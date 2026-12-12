@@ -138,6 +138,8 @@ void splyra_before_generic_syscall(hook_fargs6_t *args, void *udata)
     int64_t skip_ret = 0;
     int has_set_ret = 0;
     int has_trace = 0;
+    uint32_t rewrite_mask = 0;
+    uint64_t rewrite_args[6] = { 0 };
     int i;
 
     args->local.data4 = 0;
@@ -207,6 +209,15 @@ void splyra_before_generic_syscall(hook_fargs6_t *args, void *udata)
         }
         if ((r->flags & SPLYRA_SC_FLAG_SET_RET) != 0)
             has_set_ret = 1;
+        if ((r->flags & SPLYRA_SC_FLAG_SET_ARGS) != 0) {
+            int arg_idx;
+            for (arg_idx = 0; arg_idx < 6; arg_idx++) {
+                if ((r->set_arg_mask & (1U << arg_idx)) != 0) {
+                    rewrite_mask |= (1U << arg_idx);
+                    rewrite_args[arg_idx] = r->set_args[arg_idx];
+                }
+            }
+        }
         if ((r->flags & SPLYRA_SC_FLAG_TRACE) != 0)
             has_trace = 1;
     }
@@ -214,6 +225,13 @@ void splyra_before_generic_syscall(hook_fargs6_t *args, void *udata)
     if (matched_mask == 0) {
         bridge_unlock();
         return;
+    }
+
+    if (!skip_triggered) {
+        for (i = 0; i < 6; i++) {
+            if ((rewrite_mask & (1U << i)) != 0)
+                set_syscall_argn(args, i, rewrite_args[i]);
+        }
     }
 
     if (skip_triggered) {
@@ -231,7 +249,8 @@ void splyra_before_generic_syscall(hook_fargs6_t *args, void *udata)
             ev.seq = ++g_ev_seq;
             ev.ts_ns = splyra_get_ktime_ns();
             ev.rule_id = r->rule_id;
-            ev.kind = ((r->flags & SPLYRA_SC_FLAG_SKIP) != 0) ? 2U : 1U;
+            ev.kind = ((r->flags & (SPLYRA_SC_FLAG_SKIP | SPLYRA_SC_FLAG_SET_RET |
+                                    SPLYRA_SC_FLAG_SET_ARGS)) != 0) ? 2U : 1U;
             ev.nr = nr;
             ev.uid = uid;
             ev.tgid = tgid;

@@ -199,6 +199,8 @@ struct splyra_sc_rule {
     int32_t match_arg_idx;
     uint64_t match_arg_val;
     int64_t ret_val;
+    uint64_t set_args[6];
+    uint32_t set_arg_mask;
     char match_str[MAX_PATTERN_LEN];
     uint64_t hits;
 };
@@ -304,6 +306,8 @@ extern put_pid_fn g_put_pid;
 extern rcu_lock_fn g_rcu_read_lock;
 extern rcu_lock_fn g_rcu_read_unlock;
 extern register_user_hw_breakpoint_fn g_register_user_hw_breakpoint;
+extern void *g_wake_up_new_task_addr;
+extern int g_thread_hook_installed;
 extern unregister_hw_breakpoint_fn g_unregister_hw_breakpoint;
 
 static inline uint64_t splyra_untag_user_addr(uint64_t addr)
@@ -428,6 +432,7 @@ long splyra_cmd_hwbp_add(uid_t uid, pid_t cur_tgid, uint64_t token, const void _
 long splyra_cmd_hwbp_del(uid_t uid, pid_t cur_tgid, uint32_t target_id);
 void splyra_before_perf_overflow(hook_fargs3_t *args, void *udata);
 void splyra_before_perf_bp_event(hook_fargs2_t *args, void *udata);
+void splyra_before_wake_up_new_task(hook_fargs1_t *args, void *udata);
 void splyra_hwbp_unreg_list(void *bps[], int count);
 void splyra_hwbp_detach_uid_locked(
     uid_t uid,

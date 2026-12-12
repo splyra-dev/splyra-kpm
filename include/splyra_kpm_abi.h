@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #define SPLYRA_KPM_ABI_VER 1U
-#define SPLYRA_KPM_VER "0.7.1"
+#define SPLYRA_KPM_VER "0.8.0"
 
 #define SPLYRA_PRCTL_MAGIC         0x53504C59UL
 #define SPLYRA_CMD_PING            1UL
@@ -33,6 +33,7 @@
 #define SPLYRA_CMD_FD_HIDE_DEL     23UL
 #define SPLYRA_CMD_UNAME_SET       24UL
 #define SPLYRA_CMD_UNAME_CLEAR     25UL
+#define SPLYRA_CMD_SC_RULE_ADD_V2  26UL
 
 #define SPLYRA_CMD_ADMIN_STATUS    0x100UL
 #define SPLYRA_CMD_ADMIN_GRANT     0x101UL
@@ -70,6 +71,7 @@
 #define SPLYRA_SC_FLAG_PERSIST_UID (1U << 3)
 #define SPLYRA_SC_FLAG_MATCH_STR   (1U << 4)
 #define SPLYRA_SC_FLAG_MATCH_ARG   (1U << 5)
+#define SPLYRA_SC_FLAG_SET_ARGS    (1U << 6)
 
 #define SPLYRA_EV_FLAG_SKIPPED     (1U << 0)
 #define SPLYRA_EV_FLAG_HAS_RET     (1U << 1)
@@ -91,6 +93,7 @@
 #define SPLYRA_HW_TYPE_X           4U
 #define SPLYRA_HW_FLAG_ONCE        (1U << 0)
 #define SPLYRA_HW_FLAG_SET_REG     (1U << 1)
+#define SPLYRA_HW_FLAG_ALL_THREADS  (1U << 2)
 #define SPLYRA_HW_MAX_REG_OPS      4
 #define SPLYRA_HW_REG_SP           31
 #define SPLYRA_HW_REG_PC           32
@@ -165,6 +168,20 @@ struct splyra_sc_rule_req {
     uint64_t match_arg_val;
     int64_t ret_val;
     char match_str[MAX_PATTERN_LEN];
+};
+
+/* Additive ABI for syscall parameter rewrites; command 12 remains frozen. */
+struct splyra_sc_rule_req_v2 {
+    uint32_t nr;
+    uint32_t flags;
+    int32_t str_arg_idx;
+    int32_t match_arg_idx;
+    uint64_t match_arg_val;
+    int64_t ret_val;
+    char match_str[MAX_PATTERN_LEN];
+    uint32_t set_arg_mask;
+    uint32_t _pad;
+    uint64_t set_args[6];
 };
 
 struct splyra_user_pt_regs {

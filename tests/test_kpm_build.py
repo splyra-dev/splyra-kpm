@@ -179,6 +179,26 @@ class KpmBuildTests(unittest.TestCase):
             ["__aarch64_ldadd4_acq_rel", "__stack_chk_fail", "kf___task_pid_nr_ns", "memcpy"],
         )
 
+    def test_hwbp_new_thread_inheritance_hook_present(self):
+        core = (REPO_ROOT / "kpm" / "kpm_core.c").read_text(encoding="utf-8")
+        hwbp = (REPO_ROOT / "kpm" / "kpm_hwbp.c").read_text(encoding="utf-8")
+        abi = (REPO_ROOT / "include" / "splyra_kpm_abi.h").read_text(encoding="utf-8")
+        self.assertIn('kallsyms_lookup_name("wake_up_new_task")', core)
+        self.assertIn('splyra_before_wake_up_new_task', core)
+        self.assertIn('SPLYRA_HW_FLAG_ALL_THREADS', hwbp)
+        self.assertIn('g_register_user_hw_breakpoint((void *)&attr', hwbp)
+        self.assertIn('SPLYRA_HW_FLAG_ALL_THREADS', abi)
+
+    def test_syscall_rewrite_abi_is_additive(self):
+        abi = (REPO_ROOT / "include" / "splyra_kpm_abi.h").read_text(encoding="utf-8")
+        self.assertIn("#define SPLYRA_CMD_SC_RULE_ADD     12UL", abi)
+        self.assertIn("#define SPLYRA_CMD_SC_RULE_ADD_V2  26UL", abi)
+        self.assertIn("#define SPLYRA_SC_FLAG_SET_ARGS    (1U << 6)", abi)
+        self.assertIn("struct splyra_sc_rule_req_v2", abi)
+        self.assertIn("uint64_t set_args[6];", abi)
+        poc = (REPO_ROOT / "kpm" / "poc_client.c").read_text(encoding="utf-8")
+        self.assertIn('strcmp(op, "sc-setarg")', poc)
+
     def test_frozen_public_abi_command_numbers(self):
         abi = (REPO_ROOT / "include" / "splyra_kpm_abi.h").read_text(encoding="utf-8")
         self.assertIn("#define SPLYRA_KPM_ABI_VER 1U", abi)

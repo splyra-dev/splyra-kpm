@@ -515,8 +515,10 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
         rc = (long)eff;
         break;
     }
-    case SPLYRA_CMD_SC_RULE_ADD: {
-        struct splyra_sc_rule_req req;
+    case SPLYRA_CMD_SC_RULE_ADD:
+    case SPLYRA_CMD_SC_RULE_ADD_V2: {
+        struct splyra_sc_rule_req_v2 req;
+        size_t req_size;
         pid_t rule_tgid;
         int rule_slot = -1;
         uint32_t new_id = 0;
@@ -527,16 +529,26 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
             break;
         }
         memset(&req, 0, sizeof(req));
-        if (splyra_safe_copy_from_user(&req, in_user, sizeof(req)) != 0) {
+        req_size = (cmd == SPLYRA_CMD_SC_RULE_ADD_V2)
+                       ? sizeof(req)
+                       : sizeof(struct splyra_sc_rule_req);
+        if (splyra_safe_copy_from_user(&req, in_user, req_size) != 0) {
             rc = -EFAULT;
             break;
         }
         req.match_str[sizeof(req.match_str) - 1] = '\0';
+        if ((req.flags & SPLYRA_SC_FLAG_SET_ARGS) != 0 &&
+            (cmd != SPLYRA_CMD_SC_RULE_ADD_V2 || req.set_arg_mask == 0 ||
+             (req.set_arg_mask & ~0x3FU) != 0)) {
+            rc = -EINVAL;
+            break;
+        }
         if (req.nr >= MAX_DYN_SYSCALL_NR || req.nr == __NR_rt_sigreturn) {
             rc = -EINVAL;
             break;
         }
-        if ((req.flags & (SPLYRA_SC_FLAG_TRACE | SPLYRA_SC_FLAG_SKIP | SPLYRA_SC_FLAG_SET_RET)) == 0) {
+        if ((req.flags & (SPLYRA_SC_FLAG_TRACE | SPLYRA_SC_FLAG_SKIP | SPLYRA_SC_FLAG_SET_RET |
+                         SPLYRA_SC_FLAG_SET_ARGS)) == 0) {
             rc = -EINVAL;
             break;
         }
@@ -592,6 +604,8 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
             g_sc_rules[rule_slot].match_arg_idx = req.match_arg_idx;
             g_sc_rules[rule_slot].match_arg_val = req.match_arg_val;
             g_sc_rules[rule_slot].ret_val = req.ret_val;
+            g_sc_rules[rule_slot].set_arg_mask = req.set_arg_mask;
+            memcpy(g_sc_rules[rule_slot].set_args, req.set_args, sizeof(req.set_args));
             splyra_copy_str_safe(g_sc_rules[rule_slot].match_str, req.match_str, sizeof(g_sc_rules[rule_slot].match_str));
             g_sc_rules[rule_slot].hits = 0;
             splyra_refresh_counts_locked();

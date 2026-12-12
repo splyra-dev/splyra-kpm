@@ -58,6 +58,7 @@ static void usage(const char *prog)
             "  %s <hex_token> policy-get\n"
             "  %s <hex_token> sc-trace <nr> [str_arg] [match_str]\n"
             "  %s <hex_token> sc-hook <nr> <ret> [str_arg] [match_str]\n"
+            "  %s <hex_token> sc-setarg <nr> <arg_idx> <value> [match_arg_idx] [match_value]\n"
             "  %s <hex_token> sc-del <rule_id>\n"
             "  %s <hex_token> poll [max_count]\n"
             "  %s <hex_token> ring-stats\n"
@@ -81,7 +82,7 @@ static void usage(const char *prog)
             prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
             prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
             prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
-            prog);
+            prog, prog);
 }
 
 static unsigned long parse_policy_bit(const char *name)
@@ -107,6 +108,7 @@ int main(int argc, char **argv)
     char in_buf[320];
     char out_buf[512];
     struct splyra_sc_rule_req sc_req;
+    struct splyra_sc_rule_req_v2 sc_req_v2;
     struct splyra_event events[MAX_POLL_BATCH];
     struct splyra_ring_stats rstats;
     struct splyra_mem_req mem_req;
@@ -128,6 +130,7 @@ int main(int argc, char **argv)
     memset(in_buf, 0, sizeof(in_buf));
     memset(out_buf, 0, sizeof(out_buf));
     memset(&sc_req, 0, sizeof(sc_req));
+    memset(&sc_req_v2, 0, sizeof(sc_req_v2));
     memset(events, 0, sizeof(events));
     memset(&rstats, 0, sizeof(rstats));
     memset(&mem_req, 0, sizeof(mem_req));
@@ -284,6 +287,35 @@ int main(int argc, char **argv)
             }
             cmd = SPLYRA_CMD_SC_RULE_ADD;
             arg3 = (unsigned long)&sc_req;
+        } else if (strcmp(op, "sc-setarg") == 0) {
+            unsigned long arg_idx;
+            if (argc < 6) {
+                usage(argv[0]);
+                return 2;
+            }
+            arg_idx = strtoul(argv[4], NULL, 10);
+            if (arg_idx > 5) {
+                fprintf(stderr, "arg_idx must be 0..5\n");
+                return 2;
+            }
+            sc_req_v2.nr = (uint32_t)strtoul(argv[3], NULL, 10);
+            sc_req_v2.flags = SPLYRA_SC_FLAG_SET_ARGS | SPLYRA_SC_FLAG_PERSIST_UID;
+            sc_req_v2.str_arg_idx = -1;
+            sc_req_v2.match_arg_idx = -1;
+            sc_req_v2.set_arg_mask = 1U << arg_idx;
+            sc_req_v2.set_args[arg_idx] = strtoull(argv[5], NULL, 0);
+            if (argc >= 8) {
+                unsigned long match_idx = strtoul(argv[6], NULL, 10);
+                if (match_idx > 5) {
+                    fprintf(stderr, "match_arg_idx must be 0..5\n");
+                    return 2;
+                }
+                sc_req_v2.flags |= SPLYRA_SC_FLAG_MATCH_ARG;
+                sc_req_v2.match_arg_idx = (int32_t)match_idx;
+                sc_req_v2.match_arg_val = strtoull(argv[7], NULL, 0);
+            }
+            cmd = SPLYRA_CMD_SC_RULE_ADD_V2;
+            arg3 = (unsigned long)&sc_req_v2;
         } else if (strcmp(op, "sc-del") == 0) {
             if (argc < 4) {
                 usage(argv[0]);

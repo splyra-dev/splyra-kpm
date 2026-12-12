@@ -55,8 +55,10 @@ register_user_hw_breakpoint_fn g_register_user_hw_breakpoint = NULL;
 unregister_hw_breakpoint_fn g_unregister_hw_breakpoint = NULL;
 
 void *g_do_exit_addr = NULL;
+void *g_wake_up_new_task_addr = NULL;
 void *g_hwbp_hook_addr = NULL;
 int g_exit_hook_installed = 0;
+int g_thread_hook_installed = 0;
 int g_hwbp_hook_mode = 0;
 int g_hooked_openat2 = 0;
 int g_hooked_faccessat2 = 0;
@@ -720,6 +722,10 @@ static void unhook_all_syscalls(void)
         hook_unwrap(g_do_exit_addr, splyra_before_do_exit, NULL);
         g_exit_hook_installed = 0;
     }
+    if (g_thread_hook_installed && g_wake_up_new_task_addr) {
+        hook_unwrap(g_wake_up_new_task_addr, splyra_before_wake_up_new_task, NULL);
+        g_thread_hook_installed = 0;
+    }
     for (nr = 0; nr < MAX_DYN_SYSCALL_NR; nr++) {
         if (__atomic_load_n(&g_dyn_hooked[nr], __ATOMIC_ACQUIRE) == 2) {
             fp_unhook_syscalln((int)nr, splyra_before_generic_syscall, splyra_after_generic_syscall);
@@ -786,6 +792,7 @@ static long splyra_init(const char *args, const char *event, void *__user reserv
 
     g_task_pid_nr_ns = (task_pid_nr_ns_fn)kallsyms_lookup_name("__task_pid_nr_ns");
     g_do_exit_addr = (void *)kallsyms_lookup_name("do_exit");
+    g_wake_up_new_task_addr = (void *)kallsyms_lookup_name("wake_up_new_task");
     g_arch_copy_from_user = (arch_copy_from_user_fn)kallsyms_lookup_name("__arch_copy_from_user");
     g_arch_copy_to_user = (arch_copy_to_user_fn)kallsyms_lookup_name("__arch_copy_to_user");
     g_vmalloc = (vmalloc_fn)kallsyms_lookup_name("vmalloc");
@@ -881,6 +888,13 @@ static long splyra_init(const char *args, const char *event, void *__user reserv
             g_exit_hook_installed = 1;
         else
             pr_warn("[splyra_bridge] hook do_exit failed, process auto-cleanup disabled\n");
+    }
+
+    if (g_wake_up_new_task_addr) {
+        if (hook_wrap1(g_wake_up_new_task_addr, splyra_before_wake_up_new_task, NULL, NULL) == HOOK_NO_ERR)
+            g_thread_hook_installed = 1;
+        else
+            pr_warn("[splyra_bridge] hook wake_up_new_task failed, HWBP inheritance disabled\n");
     }
 
     if (g_register_user_hw_breakpoint && g_unregister_hw_breakpoint) {
