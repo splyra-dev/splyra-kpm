@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+/kpm/*.o
+/kpm/*.kpm
+/kpm/poc_client
+/kpm/release/
+/kpm/.cache/
