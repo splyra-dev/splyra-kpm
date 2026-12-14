@@ -76,13 +76,14 @@ static void usage(const char *prog)
             "  %s <hex_token> clear [self]\n"
             "  %s admin-status\n"
             "  %s admin-grant <uid> [hex_token]\n"
+            "  %s admin-grant-proxy <ctrl_uid> <target_uid> [ctrl_tgid] [hex_token]\n"
             "  %s admin-revoke <uid>\n"
             "  %s admin-clear\n"
             "Note: data-plane commands must run as target UID (e.g. `su <uid> -c ...`).\n",
             prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
             prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
             prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
-            prog, prog);
+            prog, prog, prog);
 }
 
 static unsigned long parse_policy_bit(const char *name)
@@ -115,6 +116,7 @@ int main(int argc, char **argv)
     struct splyra_hwbp_req hwbp_req;
     struct splyra_uname_req uname_req;
     struct splyra_diag_info diag_info;
+    struct splyra_proxy_grant_req proxy_req;
     uint8_t mem_buf[4096];
     int is_poll = 0;
     int is_ring_stats = 0;
@@ -137,6 +139,7 @@ int main(int argc, char **argv)
     memset(&hwbp_req, 0, sizeof(hwbp_req));
     memset(&uname_req, 0, sizeof(uname_req));
     memset(&diag_info, 0, sizeof(diag_info));
+    memset(&proxy_req, 0, sizeof(proxy_req));
     memset(mem_buf, 0, sizeof(mem_buf));
 
     if (strcmp(argv[1], "admin-status") == 0) {
@@ -152,6 +155,21 @@ int main(int argc, char **argv)
         cmd = SPLYRA_CMD_ADMIN_GRANT;
         arg2 = strtoul(argv[2], NULL, 10);
         arg3 = (argc >= 4) ? (unsigned long)argv[3] : 0UL;
+        arg4 = (unsigned long)out_buf;
+    } else if (strcmp(argv[1], "admin-grant-proxy") == 0) {
+        if (argc < 4) {
+            usage(argv[0]);
+            return 2;
+        }
+        op = argv[1];
+        cmd = SPLYRA_CMD_ADMIN_GRANT_PROXY;
+        proxy_req.controller_uid = (uint32_t)strtoul(argv[2], NULL, 10);
+        proxy_req.target_uid = (uint32_t)strtoul(argv[3], NULL, 10);
+        if (argc >= 5)
+            proxy_req.controller_tgid = (int32_t)strtol(argv[4], NULL, 10);
+        if (argc >= 6)
+            proxy_req.token = (uint64_t)strtoull(argv[5], NULL, 16);
+        arg3 = (unsigned long)&proxy_req;
         arg4 = (unsigned long)out_buf;
     } else if (strcmp(argv[1], "admin-revoke") == 0) {
         if (argc < 3) {

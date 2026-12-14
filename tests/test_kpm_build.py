@@ -187,7 +187,16 @@ class KpmBuildTests(unittest.TestCase):
         self.assertIn('splyra_before_wake_up_new_task', core)
         self.assertIn('SPLYRA_HW_FLAG_ALL_THREADS', hwbp)
         self.assertIn('g_register_user_hw_breakpoint((void *)&attr', hwbp)
+        self.assertIn('__atomic_load_n(&g_active_hw_watches, __ATOMIC_RELAXED) <= 0', hwbp)
+        self.assertIn('g_get_pid_task(p, PIDTYPE_PID)', hwbp)
+        self.assertIn('g_find_get_pid && g_put_pid && g_get_pid_task && g_put_task_struct', hwbp)
+        self.assertIn('!is_proxy && attach->tid == splyra_get_current_pid()', hwbp)
+        self.assertIn('g_put_task_struct(t)', hwbp)
+        self.assertIn('target_tid == child_tid', hwbp)
         self.assertIn('SPLYRA_HW_FLAG_ALL_THREADS', abi)
+        self.assertIn('#define SPLYRA_CMD_HWBP_ATTACH_TID 27UL', abi)
+        self.assertIn('#define MAX_HW_RULES               16', abi)
+        self.assertIn('#define MAX_HW_WATCHES             256', abi)
 
     def test_syscall_rewrite_abi_is_additive(self):
         abi = (REPO_ROOT / "include" / "splyra_kpm_abi.h").read_text(encoding="utf-8")
@@ -198,16 +207,44 @@ class KpmBuildTests(unittest.TestCase):
         self.assertIn("uint64_t set_args[6];", abi)
         poc = (REPO_ROOT / "kpm" / "poc_client.c").read_text(encoding="utf-8")
         self.assertIn('strcmp(op, "sc-setarg")', poc)
+        syscall = (REPO_ROOT / "kpm" / "kpm_syscall.c").read_text(encoding="utf-8")
+        self.assertIn('cur_args[0] = syscall_argn(args, 0)', syscall)
+        self.assertIn('SPLYRA_SC_FLAG_SET_RET | SPLYRA_SC_FLAG_SET_ARGS', syscall)
 
     def test_frozen_public_abi_command_numbers(self):
         abi = (REPO_ROOT / "include" / "splyra_kpm_abi.h").read_text(encoding="utf-8")
         self.assertIn("#define SPLYRA_KPM_ABI_VER 1U", abi)
         for command in range(1, 26):
             self.assertRegex(abi, rf"#define\s+SPLYRA_CMD_\w+\s+{command}UL\b")
-        for command in range(0x100, 0x104):
+        for command in range(0x100, 0x105):
             self.assertRegex(abi, rf"#define\s+SPLYRA_CMD_\w+\s+0x{command:x}UL\b")
         self.assertIn("struct splyra_hwbp_req", abi)
         self.assertIn("struct splyra_mem_req", abi)
+
+    def test_proxy_session_abi_and_safety_checks(self):
+        abi = (REPO_ROOT / "include" / "splyra_kpm_abi.h").read_text(encoding="utf-8")
+        core = (REPO_ROOT / "kpm" / "kpm_core.c").read_text(encoding="utf-8")
+        ctrl = (REPO_ROOT / "kpm" / "kpm_ctrl.c").read_text(encoding="utf-8")
+        antidebug = (REPO_ROOT / "kpm" / "kpm_antidebug.c").read_text(encoding="utf-8")
+        mem = (REPO_ROOT / "kpm" / "kpm_mem.c").read_text(encoding="utf-8")
+        hwbp = (REPO_ROOT / "kpm" / "kpm_hwbp.c").read_text(encoding="utf-8")
+        poc = (REPO_ROOT / "kpm" / "poc_client.c").read_text(encoding="utf-8")
+
+        self.assertIn("#define SPLYRA_CMD_ADMIN_GRANT_PROXY  0x104UL", abi)
+        self.assertIn("#define SPLYRA_DIAG_FLAG_PROXY_OPS   (1U << 9)", abi)
+        self.assertIn("struct splyra_proxy_grant_req", abi)
+        self.assertIn("splyra_resolve_session_locked", core)
+        self.assertIn("splyra_is_session_valid_locked", core)
+        self.assertIn("splyra_upsert_proxy_session_locked", core)
+        self.assertIn("SPLYRA_CMD_ADMIN_GRANT_PROXY", ctrl)
+        self.assertIn("SPLYRA_DIAG_FLAG_PROXY_OPS", ctrl)
+        self.assertIn("g_active_proxy_sessions", antidebug)
+        self.assertIn("g_sessions[i].controller_tgid == tgid", antidebug)
+        self.assertIn("if (is_proxy) {\n        if (target_pid <= 0 || target_pid == cur_tgid)\n            return -EINVAL;", mem)
+        self.assertIn("splyra_task_uid_matches", mem)
+        self.assertIn("if (is_proxy && req.tid <= 0)", hwbp)
+        self.assertIn("probe_remote_user_addr", hwbp)
+        self.assertIn('"admin-grant-proxy"', poc)
 
 
 if __name__ == "__main__":

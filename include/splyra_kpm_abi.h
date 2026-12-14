@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #define SPLYRA_KPM_ABI_VER 1U
-#define SPLYRA_KPM_VER "0.8.0"
+#define SPLYRA_KPM_VER "0.9.0"
 
 #define SPLYRA_PRCTL_MAGIC         0x53504C59UL
 #define SPLYRA_CMD_PING            1UL
@@ -34,11 +34,13 @@
 #define SPLYRA_CMD_UNAME_SET       24UL
 #define SPLYRA_CMD_UNAME_CLEAR     25UL
 #define SPLYRA_CMD_SC_RULE_ADD_V2  26UL
+#define SPLYRA_CMD_HWBP_ATTACH_TID 27UL
 
 #define SPLYRA_CMD_ADMIN_STATUS    0x100UL
 #define SPLYRA_CMD_ADMIN_GRANT     0x101UL
-#define SPLYRA_CMD_ADMIN_REVOKE    0x102UL
-#define SPLYRA_CMD_ADMIN_CLEAR_ALL 0x103UL
+#define SPLYRA_CMD_ADMIN_REVOKE       0x102UL
+#define SPLYRA_CMD_ADMIN_CLEAR_ALL    0x103UL
+#define SPLYRA_CMD_ADMIN_GRANT_PROXY  0x104UL
 
 #define SPLYRA_RULE_PERSIST_UID    1UL
 #define SPLYRA_POLICY_ENABLE_BIT   0x100UL
@@ -98,7 +100,8 @@
 #define SPLYRA_HW_REG_SP           31
 #define SPLYRA_HW_REG_PC           32
 #define SPLYRA_HW_REG_PC_TO_LR     33 /* regs->pc = regs->regs[30] */
-#define MAX_HW_WATCHES             16
+#define MAX_HW_RULES               16
+#define MAX_HW_WATCHES             256 /* per-thread perf-event bindings */
 
 #define FD_KIND_NONE         0
 #define FD_KIND_MAPS         1
@@ -126,11 +129,20 @@
 #define SPLYRA_DIAG_FLAG_STATX       (1U << 6)
 #define SPLYRA_DIAG_FLAG_INOTIFY     (1U << 7)
 #define SPLYRA_DIAG_FLAG_UNAME       (1U << 8)
+#define SPLYRA_DIAG_FLAG_PROXY_OPS   (1U << 9)
 
 #define PTRACE_TRACEME    0UL
 #define PTRACE_ATTACH     16UL
 #define PTRACE_SEIZE      0x4206UL
 
+
+struct splyra_proxy_grant_req {
+    uint32_t controller_uid;
+    uint32_t target_uid;
+    int32_t controller_tgid;
+    uint32_t flags;
+    uint64_t token;
+};
 
 struct splyra_uname_req {
     uint32_t mask;
@@ -228,6 +240,11 @@ struct splyra_hw_reg_op {
     int32_t reg_idx;
     uint32_t _pad;
     uint64_t val;
+};
+
+struct splyra_hwbp_attach_tid_req {
+    uint32_t rule_id;
+    int32_t tid;
 };
 
 struct splyra_hwbp_req {

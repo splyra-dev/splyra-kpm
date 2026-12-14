@@ -16,6 +16,7 @@ volatile int g_active_sc_rules = 0;
 volatile int g_active_hw_watches = 0;
 volatile int g_active_fd_hide_rules = 0;
 volatile int g_active_uname_rules = 0;
+volatile int g_active_proxy_sessions = 0;
 volatile int g_dyn_hooked[MAX_DYN_SYSCALL_NR];
 
 struct splyra_session g_sessions[MAX_SESSIONS];
@@ -48,7 +49,9 @@ get_task_mm_fn g_get_task_mm = NULL;
 mmput_fn g_mmput = NULL;
 find_get_pid_fn g_find_get_pid = NULL;
 pid_task_fn g_pid_task = NULL;
+get_pid_task_fn g_get_pid_task = NULL;
 put_pid_fn g_put_pid = NULL;
+put_task_struct_fn g_put_task_struct = NULL;
 rcu_lock_fn g_rcu_read_lock = NULL;
 rcu_lock_fn g_rcu_read_unlock = NULL;
 register_user_hw_breakpoint_fn g_register_user_hw_breakpoint = NULL;
@@ -228,6 +231,7 @@ void splyra_refresh_counts_locked(void)
     int hw = 0;
     int fdh = 0;
     int unm = 0;
+    int proxy_cnt = 0;
     int i;
 
     for (i = 0; i < MAX_RULES; i++) {
@@ -266,6 +270,10 @@ void splyra_refresh_counts_locked(void)
         if (g_uname_rules[i].active)
             unm++;
     }
+    for (i = 0; i < MAX_SESSIONS; i++) {
+        if (g_sessions[i].active && g_sessions[i].is_proxy)
+            proxy_cnt++;
+    }
 
     __atomic_store_n(&g_active_rules, rules, __ATOMIC_RELEASE);
     __atomic_store_n(&g_active_redirects, redirs, __ATOMIC_RELEASE);
@@ -276,6 +284,7 @@ void splyra_refresh_counts_locked(void)
     __atomic_store_n(&g_active_hw_watches, hw, __ATOMIC_RELEASE);
     __atomic_store_n(&g_active_fd_hide_rules, fdh, __ATOMIC_RELEASE);
     __atomic_store_n(&g_active_uname_rules, unm, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_active_proxy_sessions, proxy_cnt, __ATOMIC_RELEASE);
 }
 
 uint64_t splyra_get_ktime_ns(void)
@@ -296,7 +305,7 @@ void splyra_free_detached_ring_bufs(struct splyra_event *bufs[], int count)
     }
 }
 
-int splyra_ensure_event_ring(uid_t uid, pid_t owner_tgid, uint64_t token)
+int splyra_ensure_event_ring(uid_t uid, pid_t owner_tgid, uid_t caller_uid, uint64_t token)
 {
     struct splyra_event *new_ring_buf = NULL;
     int has_ring = 0;
@@ -324,7 +333,7 @@ int splyra_ensure_event_ring(uid_t uid, pid_t owner_tgid, uint64_t token)
     memset(new_ring_buf, 0, SPLYRA_RING_CAP * sizeof(struct splyra_event));
 
     bridge_lock();
-    if (!splyra_is_authorized_locked(uid, token)) {
+    if (!splyra_is_session_valid_locked(caller_uid, token, uid)) {
         bridge_unlock();
         g_vfree(new_ring_buf);
         return -EPERM;
@@ -389,36 +398,97 @@ void splyra_push_event_locked(uid_t uid, pid_t tgid, const struct splyra_event *
     }
 }
 
-int splyra_is_authorized_locked(uid_t uid, uint64_t token)
+int splyra_resolve_session_locked(uid_t caller_uid, uint64_t token, uid_t *target_uid_out, int *is_proxy_out)
 {
     int i;
-    if (token == 0)
+    if (token == 0 || caller_uid == 0)
         return 0;
     for (i = 0; i < MAX_SESSIONS; i++) {
-        if (g_sessions[i].active && g_sessions[i].uid == uid && g_sessions[i].token == token)
+        if (g_sessions[i].active &&
+            g_sessions[i].caller_uid == caller_uid &&
+            g_sessions[i].token == token) {
+            if (target_uid_out)
+                *target_uid_out = g_sessions[i].uid;
+            if (is_proxy_out)
+                *is_proxy_out = g_sessions[i].is_proxy;
             return 1;
+        }
     }
     return 0;
 }
 
-int splyra_upsert_session_locked(uid_t uid, uint64_t token)
+int splyra_is_session_valid_locked(uid_t caller_uid, uint64_t token, uid_t target_uid)
 {
     int i;
+    if (token == 0 || caller_uid == 0 || target_uid == 0)
+        return 0;
     for (i = 0; i < MAX_SESSIONS; i++) {
-        if (g_sessions[i].active && g_sessions[i].uid == uid) {
+        if (g_sessions[i].active &&
+            g_sessions[i].caller_uid == caller_uid &&
+            g_sessions[i].uid == target_uid &&
+            g_sessions[i].token == token) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int splyra_is_authorized_locked(uid_t uid, uint64_t token)
+{
+    return splyra_is_session_valid_locked(uid, token, uid);
+}
+
+int splyra_upsert_proxy_session_locked(
+    uid_t caller_uid,
+    uid_t target_uid,
+    pid_t controller_tgid,
+    int is_proxy,
+    uint64_t token)
+{
+    int i;
+    int proxy_flag = is_proxy ? 1 : 0;
+
+    if (token == 0 || caller_uid == 0 || target_uid == 0)
+        return -EINVAL;
+
+    for (i = 0; i < MAX_SESSIONS; i++) {
+        if (!g_sessions[i].active)
+            continue;
+        if (g_sessions[i].caller_uid == caller_uid && g_sessions[i].token == token &&
+            (g_sessions[i].uid != target_uid || g_sessions[i].is_proxy != proxy_flag)) {
+            return -EEXIST;
+        }
+    }
+
+    for (i = 0; i < MAX_SESSIONS; i++) {
+        if (g_sessions[i].active &&
+            g_sessions[i].caller_uid == caller_uid &&
+            g_sessions[i].uid == target_uid &&
+            g_sessions[i].is_proxy == proxy_flag) {
+            g_sessions[i].controller_tgid = controller_tgid;
             g_sessions[i].token = token;
+            splyra_refresh_counts_locked();
             return i;
         }
     }
     for (i = 0; i < MAX_SESSIONS; i++) {
         if (!g_sessions[i].active) {
             g_sessions[i].active = 1;
-            g_sessions[i].uid = uid;
+            g_sessions[i].is_proxy = proxy_flag;
+            g_sessions[i].caller_uid = caller_uid;
+            g_sessions[i].uid = target_uid;
+            g_sessions[i].controller_tgid = controller_tgid;
             g_sessions[i].token = token;
+            splyra_refresh_counts_locked();
             return i;
         }
     }
-    return -1;
+    return -ENOSPC;
+}
+
+int splyra_upsert_session_locked(uid_t uid, uint64_t token)
+{
+    return splyra_upsert_proxy_session_locked(uid, uid, 0, 0, token);
 }
 
 void splyra_clear_uid_rules_locked(
@@ -545,6 +615,10 @@ int splyra_revoke_uid_locked(
     for (i = 0; i < MAX_SESSIONS; i++) {
         if (g_sessions[i].active && g_sessions[i].uid == uid) {
             g_sessions[i].active = 0;
+            g_sessions[i].is_proxy = 0;
+            g_sessions[i].caller_uid = 0;
+            g_sessions[i].uid = 0;
+            g_sessions[i].controller_tgid = 0;
             g_sessions[i].token = 0;
             revoked_sess++;
         }
@@ -567,6 +641,10 @@ void splyra_clear_all_state_locked(
     int i;
     for (i = 0; i < MAX_SESSIONS; i++) {
         g_sessions[i].active = 0;
+        g_sessions[i].is_proxy = 0;
+        g_sessions[i].caller_uid = 0;
+        g_sessions[i].uid = 0;
+        g_sessions[i].controller_tgid = 0;
         g_sessions[i].token = 0;
     }
     for (i = 0; i < MAX_RULES; i++) {
@@ -809,7 +887,9 @@ static long splyra_init(const char *args, const char *event, void *__user reserv
     g_mmput = (mmput_fn)kallsyms_lookup_name("mmput");
     g_find_get_pid = (find_get_pid_fn)kallsyms_lookup_name("find_get_pid");
     g_pid_task = (pid_task_fn)kallsyms_lookup_name("pid_task");
+    g_get_pid_task = (get_pid_task_fn)kallsyms_lookup_name("get_pid_task");
     g_put_pid = (put_pid_fn)kallsyms_lookup_name("put_pid");
+    g_put_task_struct = (put_task_struct_fn)kallsyms_lookup_name("put_task_struct");
     g_rcu_read_lock = (rcu_lock_fn)kallsyms_lookup_name("__rcu_read_lock");
     g_rcu_read_unlock = (rcu_lock_fn)kallsyms_lookup_name("__rcu_read_unlock");
     g_register_user_hw_breakpoint = (register_user_hw_breakpoint_fn)kallsyms_lookup_name("register_user_hw_breakpoint");

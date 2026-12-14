@@ -5,3 +5,6 @@ __pycache__/
 /kpm/poc_client
 /kpm/release/
 /kpm/.cache/
+
+
+.winc/

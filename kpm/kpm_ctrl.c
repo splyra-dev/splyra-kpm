@@ -80,6 +80,43 @@ static long handle_admin_prctl(unsigned long cmd, uint64_t arg2, const char __us
         pr_info("[splyra_bridge] admin granted uid=%u slot=%d\n", target_uid, slot);
         return 0;
     }
+    case SPLYRA_CMD_ADMIN_GRANT_PROXY: {
+        struct splyra_proxy_grant_req preq;
+        uint64_t token;
+        int slot;
+        int len;
+
+        if (!in_user)
+            return -EINVAL;
+        memset(&preq, 0, sizeof(preq));
+        if (splyra_safe_copy_from_user(&preq, in_user, sizeof(preq)) != 0)
+            return -EFAULT;
+        if (preq.controller_uid == 0 || preq.target_uid == 0 || preq.controller_tgid < 0)
+            return -EINVAL;
+
+        token = (preq.token != 0) ? preq.token : splyra_generate_nonzero_token();
+        bridge_lock();
+        slot = splyra_upsert_proxy_session_locked((uid_t)preq.controller_uid,
+                                                  (uid_t)preq.target_uid,
+                                                  (pid_t)preq.controller_tgid,
+                                                  1,
+                                                  token);
+        bridge_unlock();
+        if (slot < 0)
+            return (long)slot;
+
+        len = snprintf(resp, sizeof(resp), "%016llx", (unsigned long long)token);
+        if (len < 0)
+            len = 0;
+        if (len >= (int)sizeof(resp))
+            len = (int)sizeof(resp) - 1;
+        resp[len] = '\0';
+        if (out_user)
+            (void)compat_copy_to_user(out_user, resp, len + 1);
+        pr_info("[splyra_bridge] admin granted proxy ctrl=%u tgid=%d target=%u slot=%d\n",
+                preq.controller_uid, preq.controller_tgid, preq.target_uid, slot);
+        return 0;
+    }
     case SPLYRA_CMD_ADMIN_REVOKE: {
         uid_t target_uid = (uid_t)arg2;
         int revoked_sess = 0;
@@ -144,8 +181,11 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
     uint64_t token;
     const char __user *in_user;
     char __user *out_user;
-    uid_t uid;
+    uid_t caller_uid;
+    uid_t uid = 0;
+    pid_t cur_tgid;
     pid_t tgid;
+    int is_proxy = 0;
     int authorized;
     long rc = -EINVAL;
     char pat[MAX_PATTERN_LEN];
@@ -161,10 +201,10 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
     token = (uint64_t)syscall_argn(args, 2);
     in_user = (const char __user *)syscall_argn(args, 3);
     out_user = (char __user *)syscall_argn(args, 4);
-    uid = current_uid();
+    caller_uid = current_uid();
 
     if (cmd >= 0x100UL) {
-        if (uid != 0)
+        if (caller_uid != 0)
             return;
         rc = handle_admin_prctl(cmd, token, in_user, out_user);
         args->skip_origin = 1;
@@ -173,18 +213,24 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
     }
 
     bridge_lock();
-    authorized = splyra_is_authorized_locked(uid, token);
+    authorized = splyra_resolve_session_locked(caller_uid, token, &uid, &is_proxy);
     bridge_unlock();
 
     if (!authorized)
         return;
 
-    tgid = splyra_get_current_tgid();
+    cur_tgid = splyra_get_current_tgid();
+    tgid = is_proxy ? 0 : cur_tgid;
 
     switch (cmd) {
     case SPLYRA_CMD_PING: {
-        int len = snprintf(resp, sizeof(resp), "splyra-bridge %s kpver=0x%x uid=%u tgid=%d",
-                           SPLYRA_KPM_VER, kpver, uid, tgid);
+        int len = is_proxy
+                      ? snprintf(resp, sizeof(resp),
+                                 "splyra-bridge %s kpver=0x%x uid=%u tgid=%d proxy=1 caller_uid=%u",
+                                 SPLYRA_KPM_VER, kpver, uid, cur_tgid, caller_uid)
+                      : snprintf(resp, sizeof(resp),
+                                 "splyra-bridge %s kpver=0x%x uid=%u tgid=%d",
+                                 SPLYRA_KPM_VER, kpver, uid, cur_tgid);
         if (len < 0)
             len = 0;
         if (len >= (int)sizeof(resp))
@@ -215,7 +261,7 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
             break;
         }
         bridge_lock();
-        if (!splyra_is_authorized_locked(uid, token)) {
+        if (!splyra_is_session_valid_locked(caller_uid, token, uid)) {
             bridge_unlock();
             return;
         }
@@ -306,7 +352,7 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
         }
 
         bridge_lock();
-        if (!splyra_is_authorized_locked(uid, token)) {
+        if (!splyra_is_session_valid_locked(caller_uid, token, uid)) {
             bridge_unlock();
             return;
         }
@@ -389,7 +435,7 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
             break;
         }
         bridge_lock();
-        if (!splyra_is_authorized_locked(uid, token)) {
+        if (!splyra_is_session_valid_locked(caller_uid, token, uid)) {
             bridge_unlock();
             return;
         }
@@ -463,7 +509,7 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
         }
 
         bridge_lock();
-        if (!splyra_is_authorized_locked(uid, token)) {
+        if (!splyra_is_session_valid_locked(caller_uid, token, uid)) {
             bridge_unlock();
             return;
         }
@@ -565,7 +611,7 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
 
         rule_tgid = (req.flags & SPLYRA_SC_FLAG_PERSIST_UID) ? 0 : tgid;
         if ((req.flags & SPLYRA_SC_FLAG_TRACE) != 0) {
-            int ring_rc = splyra_ensure_event_ring(uid, rule_tgid, token);
+            int ring_rc = splyra_ensure_event_ring(uid, rule_tgid, caller_uid, token);
             if (ring_rc != 0) {
                 rc = (long)ring_rc;
                 break;
@@ -579,7 +625,7 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
         }
 
         bridge_lock();
-        if (!splyra_is_authorized_locked(uid, token)) {
+        if (!splyra_is_session_valid_locked(caller_uid, token, uid)) {
             bridge_unlock();
             return;
         }
@@ -663,20 +709,22 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
         }
 
         bridge_lock();
-        for (i = 0; i < MAX_EVENT_RINGS && copied < (uint32_t)want; i++) {
-            if (g_event_rings[i].active && g_event_rings[i].uid == uid &&
-                g_event_rings[i].owner_tgid == tgid && g_event_rings[i].buf != NULL) {
-                while (copied < (uint32_t)want && g_event_rings[i].tail != g_event_rings[i].head) {
-                    uint32_t idx = g_event_rings[i].tail & (SPLYRA_RING_CAP - 1U);
-                    memcpy(&batch[copied], &g_event_rings[i].buf[idx], sizeof(struct splyra_event));
-                    g_event_rings[i].tail++;
-                    copied++;
+        if (tgid != 0) {
+            for (i = 0; i < MAX_EVENT_RINGS && copied < (uint32_t)want; i++) {
+                if (g_event_rings[i].active && g_event_rings[i].uid == uid &&
+                    g_event_rings[i].owner_tgid == tgid && g_event_rings[i].buf != NULL) {
+                    while (copied < (uint32_t)want && g_event_rings[i].tail != g_event_rings[i].head) {
+                        uint32_t idx = g_event_rings[i].tail & (SPLYRA_RING_CAP - 1U);
+                        memcpy(&batch[copied], &g_event_rings[i].buf[idx], sizeof(struct splyra_event));
+                        g_event_rings[i].tail++;
+                        copied++;
+                    }
                 }
             }
         }
         for (i = 0; i < MAX_EVENT_RINGS && copied < (uint32_t)want; i++) {
             if (g_event_rings[i].active && g_event_rings[i].uid == uid &&
-                g_event_rings[i].owner_tgid == 0 && g_event_rings[i].buf != NULL) {
+                (is_proxy || g_event_rings[i].owner_tgid == 0) && g_event_rings[i].buf != NULL) {
                 while (copied < (uint32_t)want && g_event_rings[i].tail != g_event_rings[i].head) {
                     uint32_t idx = g_event_rings[i].tail & (SPLYRA_RING_CAP - 1U);
                     memcpy(&batch[copied], &g_event_rings[i].buf[idx], sizeof(struct splyra_event));
@@ -696,7 +744,7 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
             rc = 0;
         }
         g_vfree(batch);
-        splyra_hwbp_sweep_muted(uid, tgid);
+        splyra_hwbp_sweep_muted(uid, tgid, is_proxy);
         break;
     }
     case SPLYRA_CMD_RING_STATS: {
@@ -710,7 +758,7 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
         bridge_lock();
         for (i = 0; i < MAX_EVENT_RINGS; i++) {
             if (g_event_rings[i].active && g_event_rings[i].uid == uid &&
-                (g_event_rings[i].owner_tgid == tgid || g_event_rings[i].owner_tgid == 0)) {
+                (is_proxy || g_event_rings[i].owner_tgid == tgid || g_event_rings[i].owner_tgid == 0)) {
                 stats.dropped += g_event_rings[i].dropped;
                 stats.pending += (g_event_rings[i].head - g_event_rings[i].tail);
             }
@@ -723,17 +771,25 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
         break;
     }
     case SPLYRA_CMD_MEM_READ:
-        rc = splyra_cmd_mem_read(uid, tgid, in_user);
+        rc = splyra_cmd_mem_read(uid, cur_tgid, is_proxy, in_user);
         break;
     case SPLYRA_CMD_MEM_WRITE:
-        rc = splyra_cmd_mem_write(uid, tgid, in_user);
+        rc = splyra_cmd_mem_write(uid, cur_tgid, is_proxy, in_user);
         break;
     case SPLYRA_CMD_HWBP_ADD:
-        rc = splyra_cmd_hwbp_add(uid, tgid, token, in_user);
+        rc = splyra_cmd_hwbp_add(uid, tgid, is_proxy, caller_uid, token, in_user);
         break;
     case SPLYRA_CMD_HWBP_DEL:
-        rc = splyra_cmd_hwbp_del(uid, tgid, (uint32_t)(unsigned long)in_user);
+        rc = splyra_cmd_hwbp_del(uid, tgid, is_proxy, (uint32_t)(unsigned long)in_user);
         break;
+    case SPLYRA_CMD_HWBP_ATTACH_TID: {
+        struct splyra_hwbp_attach_tid_req attach;
+        if (!in_user || splyra_safe_copy_from_user(&attach, in_user, sizeof(attach)) != 0)
+            rc = -EFAULT;
+        else
+            rc = splyra_cmd_hwbp_attach_tid(uid, tgid, is_proxy, &attach);
+        break;
+    }
     case SPLYRA_CMD_RULE_SET_ENABLED: {
         uint32_t target_id = (uint32_t)(unsigned long)in_user;
         int enable = ((unsigned long)out_user != 0) ? 1 : 0;
@@ -753,7 +809,7 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
         }
         for (i = 0; i < MAX_HW_WATCHES; i++) {
             if (g_hw_watches[i].active && g_hw_watches[i].uid == uid &&
-                g_hw_watches[i].owner_tgid == tgid &&
+                (is_proxy || g_hw_watches[i].owner_tgid == tgid) &&
                 g_hw_watches[i].rule_id == target_id) {
                 g_hw_watches[i].user_disabled = enable ? 0 : 1;
                 updated++;
@@ -811,6 +867,7 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
             diag->flags |= SPLYRA_DIAG_FLAG_INOTIFY;
         if (g_hooked_uname)
             diag->flags |= SPLYRA_DIAG_FLAG_UNAME;
+        diag->flags |= SPLYRA_DIAG_FLAG_PROXY_OPS;
 
         diag->hwbp_mode = g_hwbp_hook_mode;
         diag->ring_cap = SPLYRA_RING_CAP;
@@ -906,7 +963,7 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
             break;
         }
         bridge_lock();
-        if (!splyra_is_authorized_locked(uid, token)) {
+        if (!splyra_is_session_valid_locked(caller_uid, token, uid)) {
             bridge_unlock();
             return;
         }
@@ -992,7 +1049,7 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
         ureq.machine[SPLYRA_UNAME_FIELD_LEN - 1] = '\0';
 
         bridge_lock();
-        if (!splyra_is_authorized_locked(uid, token)) {
+        if (!splyra_is_session_valid_locked(caller_uid, token, uid)) {
             bridge_unlock();
             return;
         }
@@ -1047,7 +1104,7 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
         break;
     }
     case SPLYRA_CMD_CLEAR: {
-        int all_uid = ((unsigned long)in_user != 0) ? 1 : 0;
+        int all_uid = (is_proxy || (unsigned long)in_user != 0) ? 1 : 0;
         int removed = 0;
         struct splyra_event *free_bufs[MAX_EVENT_RINGS];
         int free_cnt = 0;
@@ -1151,7 +1208,7 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
         }
         for (i = 0; i < MAX_HW_WATCHES; i++) {
             if (g_hw_watches[i].active && g_hw_watches[i].uid == uid &&
-                g_hw_watches[i].owner_tgid == tgid) {
+                (is_proxy || g_hw_watches[i].owner_tgid == tgid)) {
                 int w = snprintf(resp + pos, sizeof(resp) - (size_t)pos,
                                  "hwbp[%u]:tid=%d type=%u len=%u en=%d addr=0x%llx (hits=%llu)\n",
                                  g_hw_watches[i].rule_id, g_hw_watches[i].target_tid,
@@ -1271,9 +1328,42 @@ long splyra_ctl0(const char *args, char *__user out_msg, int outlen)
             bridge_unlock();
 
             if (slot < 0) {
-                snprintf(resp, sizeof(resp), "error: max sessions (%d) reached", MAX_SESSIONS);
+                snprintf(resp, sizeof(resp), "error: failed creating session (%d)", slot);
             } else {
                 snprintf(resp, sizeof(resp), "ok uid=%u token=%016llx", uid, (unsigned long long)token);
+            }
+        }
+    } else if (strncmp(args, "proxy ", 6) == 0) {
+        uid_t ctrl_uid = 0;
+        uid_t target_uid = 0;
+        const char *rest = NULL;
+        uint64_t token = 0;
+        int slot = -1;
+
+        if (splyra_parse_u32_dec_str(args + 6, &ctrl_uid, &rest) != 0 ||
+            splyra_parse_u32_dec_str(rest, &target_uid, &rest) != 0) {
+            snprintf(resp, sizeof(resp), "usage: proxy <ctrl_uid> <target_uid> [hex_token]");
+        } else {
+            while (*rest == ' ' || *rest == '\t')
+                rest++;
+            if (*rest != '\0') {
+                if (splyra_parse_u64_hex_str(rest, &token) != 0 || token == 0) {
+                    snprintf(resp, sizeof(resp), "error: invalid non-zero hex token");
+                    goto out_copy;
+                }
+            } else {
+                token = splyra_generate_nonzero_token();
+            }
+
+            bridge_lock();
+            slot = splyra_upsert_proxy_session_locked(ctrl_uid, target_uid, 0, 1, token);
+            bridge_unlock();
+
+            if (slot < 0) {
+                snprintf(resp, sizeof(resp), "error: failed creating proxy session (%d)", slot);
+            } else {
+                snprintf(resp, sizeof(resp), "ok ctrl=%u target=%u token=%016llx",
+                         ctrl_uid, target_uid, (unsigned long long)token);
             }
         }
     } else if (strncmp(args, "revoke ", 7) == 0) {
@@ -1367,7 +1457,7 @@ long splyra_ctl0(const char *args, char *__user out_msg, int outlen)
         else
             resp[pos] = '\0';
     } else {
-        splyra_copy_str_safe(resp, "usage: status | grant <uid> [hex_token] | revoke <uid> | rules | clear", sizeof(resp));
+        splyra_copy_str_safe(resp, "usage: status | grant <uid> [hex_token] | proxy <ctrl_uid> <target_uid> [hex_token] | revoke <uid> | rules | clear", sizeof(resp));
     }
 
 out_copy:

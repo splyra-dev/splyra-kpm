@@ -116,7 +116,10 @@ struct splyra_dirent64 {
 
 struct splyra_session {
     int active;
-    uid_t uid;
+    int is_proxy;
+    uid_t caller_uid;
+    uid_t uid;             /* Effective target UID */
+    pid_t controller_tgid; /* Optional controller TGID for auto-cleanup on exit */
     uint64_t token;
 };
 
@@ -254,7 +257,9 @@ typedef struct mm_struct *(*get_task_mm_fn)(struct task_struct *task);
 typedef void (*mmput_fn)(struct mm_struct *mm);
 typedef struct pid *(*find_get_pid_fn)(int nr);
 typedef struct task_struct *(*pid_task_fn)(struct pid *pid, enum pid_type type);
+typedef struct task_struct *(*get_pid_task_fn)(struct pid *pid, enum pid_type type);
 typedef void (*put_pid_fn)(struct pid *pid);
+typedef void (*put_task_struct_fn)(struct task_struct *task);
 typedef void (*rcu_lock_fn)(void);
 typedef struct perf_event *(*register_user_hw_breakpoint_fn)(void *attr, void *triggered, void *context, struct task_struct *tsk);
 typedef void (*unregister_hw_breakpoint_fn)(struct perf_event *bp);
@@ -270,6 +275,7 @@ extern volatile int g_active_sc_rules;
 extern volatile int g_active_hw_watches;
 extern volatile int g_active_fd_hide_rules;
 extern volatile int g_active_uname_rules;
+extern volatile int g_active_proxy_sessions;
 extern volatile int g_dyn_hooked[MAX_DYN_SYSCALL_NR];
 
 extern struct splyra_session g_sessions[MAX_SESSIONS];
@@ -302,7 +308,9 @@ extern get_task_mm_fn g_get_task_mm;
 extern mmput_fn g_mmput;
 extern find_get_pid_fn g_find_get_pid;
 extern pid_task_fn g_pid_task;
+extern get_pid_task_fn g_get_pid_task;
 extern put_pid_fn g_put_pid;
+extern put_task_struct_fn g_put_task_struct;
 extern rcu_lock_fn g_rcu_read_lock;
 extern rcu_lock_fn g_rcu_read_unlock;
 extern register_user_hw_breakpoint_fn g_register_user_hw_breakpoint;
@@ -353,9 +361,17 @@ uint64_t splyra_generate_nonzero_token(void);
 void splyra_refresh_counts_locked(void);
 uint64_t splyra_get_ktime_ns(void);
 void splyra_free_detached_ring_bufs(struct splyra_event *bufs[], int count);
-int splyra_ensure_event_ring(uid_t uid, pid_t owner_tgid, uint64_t token);
+int splyra_ensure_event_ring(uid_t uid, pid_t owner_tgid, uid_t caller_uid, uint64_t token);
 void splyra_push_event_locked(uid_t uid, pid_t tgid, const struct splyra_event *ev);
+int splyra_resolve_session_locked(uid_t caller_uid, uint64_t token, uid_t *target_uid_out, int *is_proxy_out);
+int splyra_is_session_valid_locked(uid_t caller_uid, uint64_t token, uid_t target_uid);
 int splyra_is_authorized_locked(uid_t uid, uint64_t token);
+int splyra_upsert_proxy_session_locked(
+    uid_t caller_uid,
+    uid_t target_uid,
+    pid_t controller_tgid,
+    int is_proxy,
+    uint64_t token);
 int splyra_upsert_session_locked(uid_t uid, uint64_t token);
 void splyra_clear_uid_rules_locked(
     uid_t uid,
@@ -424,12 +440,24 @@ void splyra_before_generic_syscall(hook_fargs6_t *args, void *udata);
 void splyra_after_generic_syscall(hook_fargs6_t *args, void *udata);
 
 /* kpm_mem.c */
-long splyra_cmd_mem_read(uid_t uid, pid_t cur_tgid, const void __user *in_user);
-long splyra_cmd_mem_write(uid_t uid, pid_t cur_tgid, const void __user *in_user);
+int splyra_task_uid_matches(struct task_struct *task, uid_t expected_uid);
+long splyra_cmd_mem_read(uid_t uid, pid_t cur_tgid, int is_proxy, const void __user *in_user);
+long splyra_cmd_mem_write(uid_t uid, pid_t cur_tgid, int is_proxy, const void __user *in_user);
 
 /* kpm_hwbp.c */
-long splyra_cmd_hwbp_add(uid_t uid, pid_t cur_tgid, uint64_t token, const void __user *in_user);
-long splyra_cmd_hwbp_del(uid_t uid, pid_t cur_tgid, uint32_t target_id);
+long splyra_cmd_hwbp_add(
+    uid_t uid,
+    pid_t eff_tgid,
+    int is_proxy,
+    uid_t caller_uid,
+    uint64_t token,
+    const void __user *in_user);
+long splyra_cmd_hwbp_attach_tid(
+    uid_t uid,
+    pid_t eff_tgid,
+    int is_proxy,
+    const struct splyra_hwbp_attach_tid_req *attach);
+long splyra_cmd_hwbp_del(uid_t uid, pid_t eff_tgid, int is_proxy, uint32_t target_id);
 void splyra_before_perf_overflow(hook_fargs3_t *args, void *udata);
 void splyra_before_perf_bp_event(hook_fargs2_t *args, void *udata);
 void splyra_before_wake_up_new_task(hook_fargs1_t *args, void *udata);
@@ -449,7 +477,7 @@ void splyra_hwbp_detach_exit_locked(
     void *bps[MAX_HW_WATCHES],
     int *cnt_out,
     int *removed_out);
-void splyra_hwbp_sweep_muted(uid_t uid, pid_t tgid);
+void splyra_hwbp_sweep_muted(uid_t uid, pid_t eff_tgid, int is_proxy);
 
 /* kpm_ctrl.c */
 void splyra_before_prctl(hook_fargs5_t *args, void *udata);

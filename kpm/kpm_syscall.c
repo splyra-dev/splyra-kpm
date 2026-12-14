@@ -310,7 +310,6 @@ void splyra_before_generic_syscall(hook_fargs6_t *args, void *udata)
     if (has_trace || has_set_ret) {
         args->local.data4 = matched_mask;
         args->local.data5 = ((uint64_t)uid << 32) | (uint32_t)tgid;
-        args->local.data6 = raw_args[0];
         args->local.data7 = (uint64_t)(uint32_t)tid;
     }
     bridge_unlock();
@@ -323,7 +322,6 @@ void splyra_after_generic_syscall(hook_fargs6_t *args, void *udata)
     pid_t tgid;
     pid_t tid;
     uint32_t nr;
-    uint64_t orig_arg0;
     struct sc_after_item items[MAX_SC_RULES];
     int item_cnt = 0;
     int has_set_ret = 0;
@@ -343,7 +341,6 @@ void splyra_after_generic_syscall(hook_fargs6_t *args, void *udata)
     nr = (uint32_t)(uintptr_t)udata;
     uid = (uid_t)(args->local.data5 >> 32);
     tgid = (pid_t)(uint32_t)(args->local.data5 & 0xFFFFFFFFU);
-    orig_arg0 = args->local.data6;
     tid = (pid_t)(uint32_t)args->local.data7;
 
     bridge_lock();
@@ -379,7 +376,9 @@ void splyra_after_generic_syscall(hook_fargs6_t *args, void *udata)
         return;
 
     read_syscall_pt_regs(args, &ev_pc, &ev_lr, &ev_sp);
-    cur_args[0] = orig_arg0;
+    /* All six arguments may have been rewritten by the before hook.  The
+     * after event must expose one coherent post-rewrite snapshot. */
+    cur_args[0] = syscall_argn(args, 0);
     for (k = 1; k < 6; k++)
         cur_args[k] = syscall_argn(args, k);
 
@@ -397,7 +396,7 @@ void splyra_after_generic_syscall(hook_fargs6_t *args, void *udata)
         ev.seq = ++g_ev_seq;
         ev.ts_ns = splyra_get_ktime_ns();
         ev.rule_id = items[i].rule_id;
-        ev.kind = ((items[i].flags & SPLYRA_SC_FLAG_SET_RET) != 0) ? 2U : 1U;
+        ev.kind = ((items[i].flags & (SPLYRA_SC_FLAG_SET_RET | SPLYRA_SC_FLAG_SET_ARGS)) != 0) ? 2U : 1U;
         ev.nr = nr;
         ev.uid = uid;
         ev.tgid = tgid;

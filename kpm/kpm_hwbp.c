@@ -166,7 +166,7 @@ void splyra_hwbp_detach_exit_locked(
         *removed_out = removed;
 }
 
-void splyra_hwbp_sweep_muted(uid_t uid, pid_t tgid)
+void splyra_hwbp_sweep_muted(uid_t uid, pid_t eff_tgid, int is_proxy)
 {
     void *bps[MAX_HW_WATCHES];
     int cnt = 0;
@@ -178,7 +178,8 @@ void splyra_hwbp_sweep_muted(uid_t uid, pid_t tgid)
     bridge_lock();
     for (i = 0; i < MAX_HW_WATCHES; i++) {
         if (g_hw_watches[i].active && g_hw_watches[i].muted &&
-            g_hw_watches[i].uid == uid && g_hw_watches[i].owner_tgid == tgid) {
+            g_hw_watches[i].uid == uid &&
+            (is_proxy || g_hw_watches[i].owner_tgid == eff_tgid)) {
             if (g_hw_watches[i].bp && cnt < MAX_HW_WATCHES)
                 bps[cnt++] = g_hw_watches[i].bp;
             g_hw_watches[i].active = 0;
@@ -195,11 +196,60 @@ void splyra_hwbp_sweep_muted(uid_t uid, pid_t tgid)
     splyra_hwbp_unreg_list(bps, cnt);
 }
 
+static long probe_remote_user_addr(pid_t target_tid, uid_t expected_uid, uint64_t addr, uint32_t len)
+{
+    struct pid *p;
+    struct task_struct *t;
+    struct mm_struct *mm = NULL;
+    int uid_ok = 0;
+    uint8_t probe[8];
+    int got;
+
+    if (target_tid <= 0)
+        return -EINVAL;
+    if (!g_find_get_pid || !g_pid_task || !g_put_pid ||
+        !g_get_task_mm || !g_mmput || !g_access_remote_vm)
+        return -EOPNOTSUPP;
+
+    p = g_find_get_pid(target_tid);
+    if (!p)
+        return -ESRCH;
+
+    if (g_rcu_read_lock)
+        g_rcu_read_lock();
+    t = g_pid_task(p, PIDTYPE_PID);
+    if (!t) {
+        if (g_rcu_read_unlock)
+            g_rcu_read_unlock();
+        g_put_pid(p);
+        return -ESRCH;
+    }
+    if (expected_uid != 0)
+        uid_ok = splyra_task_uid_matches(t, expected_uid);
+    if (uid_ok == 0)
+        mm = g_get_task_mm(t);
+    if (g_rcu_read_unlock)
+        g_rcu_read_unlock();
+    g_put_pid(p);
+
+    if (uid_ok != 0)
+        return (long)uid_ok;
+    if (!mm)
+        return -EINVAL;
+
+    got = g_access_remote_vm(mm, (unsigned long)addr, probe, (int)len, SPLYRA_FOLL_FORCE);
+    g_mmput(mm);
+    return (got == (int)len) ? 0 : -EFAULT;
+}
+
 static void *register_for_tid(
     const struct splyra_perf_event_attr *attr,
     pid_t target_tid,
     pid_t cur_pid,
     pid_t cur_tgid,
+    uid_t expected_uid,
+    int is_proxy,
+    pid_t *resolved_tgid_out,
     long *err_out)
 {
     struct pid *p;
@@ -207,17 +257,22 @@ static void *register_for_tid(
     struct perf_event *bp;
     pid_t task_tgid;
 
-    if (target_tid == cur_pid) {
+    if (!is_proxy && target_tid == cur_pid) {
         bp = g_register_user_hw_breakpoint((void *)attr, NULL, NULL, current);
         if (is_err_ptr(bp)) {
             if (err_out)
                 *err_out = err_ptr_val(bp);
             return NULL;
         }
+        if (resolved_tgid_out)
+            *resolved_tgid_out = cur_tgid;
         return (void *)bp;
     }
 
-    if (!g_find_get_pid || !g_pid_task || !g_put_pid) {
+    /* pid_task() only gives an RCU-borrowed pointer.  Never pass that pointer
+     * to register_user_hw_breakpoint after dropping RCU: obtain a task ref
+     * with get_pid_task() and release it only after registration returns. */
+    if (!g_find_get_pid || !g_put_pid || !g_get_pid_task || !g_put_task_struct) {
         if (err_out)
             *err_out = -EOPNOTSUPP;
         return NULL;
@@ -229,57 +284,60 @@ static void *register_for_tid(
             *err_out = -ESRCH;
         return NULL;
     }
-
-    if (g_rcu_read_lock)
-        g_rcu_read_lock();
-    t = g_pid_task(p, PIDTYPE_PID);
+    t = g_get_pid_task(p, PIDTYPE_PID);
+    g_put_pid(p);
     if (!t) {
-        if (g_rcu_read_unlock)
-            g_rcu_read_unlock();
-        g_put_pid(p);
         if (err_out)
             *err_out = -ESRCH;
         return NULL;
     }
+
     task_tgid = g_task_pid_nr_ns ? g_task_pid_nr_ns(t, PIDTYPE_TGID, NULL) : 0;
-    if (task_tgid != cur_tgid) {
-        if (g_rcu_read_unlock)
-            g_rcu_read_unlock();
-        g_put_pid(p);
+    if (is_proxy) {
+        int uid_ok = (expected_uid != 0) ? splyra_task_uid_matches(t, expected_uid) : 0;
+        if (uid_ok != 0 || task_tgid <= 0) {
+            g_put_task_struct(t);
+            if (err_out)
+                *err_out = (uid_ok != 0) ? (long)uid_ok : -ESRCH;
+            return NULL;
+        }
+    } else if (task_tgid != cur_tgid) {
+        g_put_task_struct(t);
         if (err_out)
             *err_out = -EPERM;
         return NULL;
     }
-    if (g_rcu_read_unlock)
-        g_rcu_read_unlock();
 
     bp = g_register_user_hw_breakpoint((void *)attr, NULL, NULL, t);
-    g_put_pid(p);
-
+    g_put_task_struct(t);
     if (is_err_ptr(bp)) {
         if (err_out)
             *err_out = err_ptr_val(bp);
         return NULL;
     }
+    if (resolved_tgid_out)
+        *resolved_tgid_out = task_tgid;
     return (void *)bp;
 }
 
 void splyra_before_wake_up_new_task(hook_fargs1_t *args, void *udata)
 {
     struct task_struct *child;
-    struct splyra_hwbp_req req;
+    struct splyra_hwbp_req reqs[MAX_HW_RULES];
     struct splyra_perf_event_attr attr;
-    struct splyra_hw_watch *src = NULL;
-    void *bp = NULL;
+    void *bps[MAX_HW_WATCHES];
+    uint32_t rule_ids[MAX_HW_RULES];
     pid_t child_tid;
     pid_t child_tgid;
     uid_t uid;
-    int slot = -1;
-    uint32_t src_rule_id = 0;
+    int req_cnt = 0;
     int i;
-    long reg_err = 0;
     (void)udata;
 
+    /* This hook is installed system-wide.  Do not even resolve task IDs or
+     * take bridge_lock when no watch is active. */
+    if (__atomic_load_n(&g_active_hw_watches, __ATOMIC_RELAXED) <= 0)
+        return;
     if (!args || !g_register_user_hw_breakpoint || !g_unregister_hw_breakpoint || !g_task_pid_nr_ns)
         return;
     child = (struct task_struct *)(uintptr_t)args->arg0;
@@ -291,80 +349,149 @@ void splyra_before_wake_up_new_task(hook_fargs1_t *args, void *udata)
         return;
     uid = current_uid();
 
-    memset(&req, 0, sizeof(req));
+    memset(reqs, 0, sizeof(reqs));
+    memset(bps, 0, sizeof(bps));
+    memset(rule_ids, 0, sizeof(rule_ids));
+
+    /* Snapshot one request per rule, not one request per existing binding. */
     bridge_lock();
-    for (i = 0; i < MAX_HW_WATCHES; i++) {
-        if (!g_hw_watches[i].active || g_hw_watches[i].muted ||
-            (g_hw_watches[i].flags & SPLYRA_HW_FLAG_ALL_THREADS) == 0 ||
-            g_hw_watches[i].uid != uid || g_hw_watches[i].owner_tgid != child_tgid)
+    for (i = 0; i < MAX_HW_WATCHES && req_cnt < MAX_HW_RULES; i++) {
+        struct splyra_hw_watch *src = &g_hw_watches[i];
+        int j;
+        int duplicate = 0;
+        int already_attached = 0;
+        if (!src->active || src->muted ||
+            (src->flags & SPLYRA_HW_FLAG_ALL_THREADS) == 0 ||
+            src->uid != uid || src->owner_tgid != child_tgid)
             continue;
-        if (g_hw_watches[i].target_tid == child_tid)
-            goto out_unlock;
-        if (!src)
-            src = &g_hw_watches[i];
+
+        for (j = 0; j < req_cnt; j++) {
+            if (rule_ids[j] == src->rule_id) {
+                duplicate = 1;
+                break;
+            }
+        }
+        if (duplicate)
+            continue;
+        for (j = 0; j < MAX_HW_WATCHES; j++) {
+            if (g_hw_watches[j].active && g_hw_watches[j].uid == uid &&
+                g_hw_watches[j].owner_tgid == child_tgid &&
+                g_hw_watches[j].rule_id == src->rule_id &&
+                g_hw_watches[j].target_tid == child_tid) {
+                already_attached = 1;
+                break;
+            }
+        }
+        if (already_attached)
+            continue;
+
+        rule_ids[req_cnt] = src->rule_id;
+        reqs[req_cnt].addr = src->addr;
+        reqs[req_cnt].bp_type = src->bp_type;
+        reqs[req_cnt].bp_len = src->bp_len;
+        reqs[req_cnt].tid = child_tid;
+        reqs[req_cnt].flags = src->flags;
+        reqs[req_cnt].reg_op_cnt = src->reg_op_cnt;
+        for (j = 0; j < SPLYRA_HW_MAX_REG_OPS; j++)
+            reqs[req_cnt].reg_ops[j] = src->reg_ops[j];
+        req_cnt++;
     }
-    if (!src)
-        goto out_unlock;
-    for (i = 0; i < MAX_HW_WATCHES; i++) {
-        if (!g_hw_watches[i].active) {
-            slot = i;
-            break;
+    bridge_unlock();
+
+    for (i = 0; i < req_cnt; i++) {
+        int slot = -1;
+        int rule_slot = -1;
+        int j;
+        init_hwbp_attr(&attr, &reqs[i]);
+        bps[i] = g_register_user_hw_breakpoint((void *)&attr, NULL, NULL, child);
+        if (is_err_ptr(bps[i])) {
+            pr_warn("[splyra_bridge] hwbp inherit tid=%d failed: %ld\n", child_tid, err_ptr_val(bps[i]));
+            bps[i] = NULL;
+            continue;
+        }
+
+        /* Revalidate the rule and find the slot after the sleeping operation.
+         * A delete/reuse cannot turn into a zombie binding. */
+        bridge_lock();
+        for (j = 0; j < MAX_HW_WATCHES; j++) {
+            if (g_hw_watches[j].active && g_hw_watches[j].uid == uid &&
+                g_hw_watches[j].owner_tgid == child_tgid &&
+                g_hw_watches[j].rule_id == rule_ids[i] &&
+                (g_hw_watches[j].flags & SPLYRA_HW_FLAG_ALL_THREADS) != 0 &&
+                !g_hw_watches[j].muted) {
+                rule_slot = j;
+                break;
+            }
+        }
+        if (rule_slot >= 0) {
+            /* Another concurrent create path may have attached this child
+             * while registration was in progress.  Keep the operation
+             * idempotent and discard our duplicate perf event. */
+            for (j = 0; j < MAX_HW_WATCHES; j++) {
+                if (g_hw_watches[j].active && g_hw_watches[j].uid == uid &&
+                    g_hw_watches[j].owner_tgid == child_tgid &&
+                    g_hw_watches[j].rule_id == rule_ids[i] &&
+                    g_hw_watches[j].target_tid == child_tid) {
+                    slot = -2;
+                    break;
+                }
+            }
+            if (slot != -2) {
+                for (j = 0; j < MAX_HW_WATCHES; j++) {
+                    if (!g_hw_watches[j].active) {
+                        slot = j;
+                        break;
+                    }
+                }
+            }
+            if (slot >= 0) {
+                struct splyra_hw_watch *w = &g_hw_watches[slot];
+                struct splyra_hw_watch *rule = &g_hw_watches[rule_slot];
+                w->active = 1;
+                w->muted = 0;
+                w->user_disabled = rule->user_disabled;
+                w->rule_id = rule->rule_id;
+                w->uid = uid;
+                w->owner_tgid = child_tgid;
+                w->target_tid = child_tid;
+                w->addr = reqs[i].addr;
+                w->bp_type = reqs[i].bp_type;
+                w->bp_len = reqs[i].bp_len;
+                w->flags = reqs[i].flags;
+                w->reg_op_cnt = reqs[i].reg_op_cnt;
+                for (j = 0; j < SPLYRA_HW_MAX_REG_OPS; j++)
+                    w->reg_ops[j] = reqs[i].reg_ops[j];
+                w->bp = bps[i];
+                w->hits = 0;
+                bps[i] = NULL;
+                splyra_refresh_counts_locked();
+            }
+        }
+        bridge_unlock();
+
+        if (bps[i]) {
+            g_unregister_hw_breakpoint((struct perf_event *)bps[i]);
+            bps[i] = NULL;
+            if (rule_slot >= 0 && slot == -1)
+                pr_warn("[splyra_bridge] hwbp inherit tid=%d skipped: no binding slot\n", child_tid);
         }
     }
-    src_rule_id = src->rule_id;
-    req.addr = src->addr;
-    req.bp_type = src->bp_type;
-    req.bp_len = src->bp_len;
-    req.tid = child_tid;
-    req.flags = src->flags;
-    req.reg_op_cnt = src->reg_op_cnt;
-    for (i = 0; i < SPLYRA_HW_MAX_REG_OPS; i++)
-        req.reg_ops[i] = src->reg_ops[i];
-out_unlock:
-    bridge_unlock();
-
-    if (!src || slot < 0)
-        return;
-    init_hwbp_attr(&attr, &req);
-    bp = g_register_user_hw_breakpoint((void *)&attr, NULL, NULL, child);
-    if (is_err_ptr(bp)) {
-        reg_err = err_ptr_val(bp);
-        pr_warn("[splyra_bridge] hwbp inherit tid=%d failed: %ld\\n", child_tid, reg_err);
-        return;
-    }
-
-    bridge_lock();
-    if (!g_hw_watches[slot].active) {
-        g_hw_watches[slot].active = 1;
-        g_hw_watches[slot].muted = 0;
-        g_hw_watches[slot].user_disabled = 0;
-        g_hw_watches[slot].rule_id = src_rule_id;
-        g_hw_watches[slot].uid = uid;
-        g_hw_watches[slot].owner_tgid = child_tgid;
-        g_hw_watches[slot].target_tid = child_tid;
-        g_hw_watches[slot].addr = req.addr;
-        g_hw_watches[slot].bp_type = req.bp_type;
-        g_hw_watches[slot].bp_len = req.bp_len;
-        g_hw_watches[slot].flags = req.flags;
-        g_hw_watches[slot].reg_op_cnt = req.reg_op_cnt;
-        for (i = 0; i < SPLYRA_HW_MAX_REG_OPS; i++)
-            g_hw_watches[slot].reg_ops[i] = req.reg_ops[i];
-        g_hw_watches[slot].bp = bp;
-        g_hw_watches[slot].hits = 0;
-        splyra_refresh_counts_locked();
-        bp = NULL;
-    }
-    bridge_unlock();
-    if (bp)
-        g_unregister_hw_breakpoint((struct perf_event *)bp);
 }
 
-long splyra_cmd_hwbp_add(uid_t uid, pid_t cur_tgid, uint64_t token, const void __user *in_user)
+long splyra_cmd_hwbp_add(
+    uid_t uid,
+    pid_t eff_tgid,
+    int is_proxy,
+    uid_t caller_uid,
+    uint64_t token,
+    const void __user *in_user)
 {
     struct splyra_hwbp_req req;
     struct splyra_perf_event_attr attr;
     pid_t cur_pid;
     pid_t attach_tids[2];
+    pid_t resolved_tgid = eff_tgid;
+    pid_t owner_tgid = eff_tgid;
     void *bps[2];
     int slots[2];
     int need_cnt = 1;
@@ -408,17 +535,21 @@ long splyra_cmd_hwbp_add(uid_t uid, pid_t cur_tgid, uint64_t token, const void _
     }
     if (req.tid < 0)
         return -EINVAL;
-    if (req.tid == 0)
-        req.flags |= SPLYRA_HW_FLAG_ALL_THREADS;
+    if (is_proxy && req.tid <= 0)
+        return -EINVAL;
 
-    if (g_access_process_vm) {
+    if (is_proxy) {
+        long probe_rc = probe_remote_user_addr(req.tid, uid, req.addr, req.bp_len);
+        if (probe_rc != 0)
+            return probe_rc;
+    } else if (g_access_process_vm) {
         uint8_t probe[8];
         int got = g_access_process_vm(current, (unsigned long)req.addr, probe, (int)req.bp_len, SPLYRA_FOLL_FORCE);
         if (got != (int)req.bp_len)
             return -EFAULT;
     }
 
-    ring_rc = splyra_ensure_event_ring(uid, cur_tgid, token);
+    ring_rc = splyra_ensure_event_ring(uid, eff_tgid, caller_uid, token);
     if (ring_rc != 0)
         return (long)ring_rc;
 
@@ -431,10 +562,18 @@ long splyra_cmd_hwbp_add(uid_t uid, pid_t cur_tgid, uint64_t token, const void _
     slots[0] = -1;
     slots[1] = -1;
 
-    if (req.tid == 0) {
+    if (!is_proxy && req.tid == 0) {
         attach_tids[0] = cur_pid;
-        if (cur_tgid > 0 && cur_tgid != cur_pid && g_find_get_pid && g_pid_task && g_put_pid) {
-            attach_tids[1] = cur_tgid;
+        /* Binding the leader is a best-effort convenience for the default
+         * current-thread watch.  Only queue it when register_for_tid() can
+         * safely hold and release a task reference.  In particular, several
+         * 4.19 kernels expose get_pid_task but do not expose put_task_struct;
+         * making the leader mandatory there used to roll back even the valid
+         * current-thread binding with -EOPNOTSUPP.
+         */
+        if (eff_tgid > 0 && eff_tgid != cur_pid &&
+            g_find_get_pid && g_put_pid && g_get_pid_task && g_put_task_struct) {
+            attach_tids[1] = eff_tgid;
             need_cnt = 2;
         }
     } else {
@@ -445,18 +584,43 @@ long splyra_cmd_hwbp_add(uid_t uid, pid_t cur_tgid, uint64_t token, const void _
 
     for (i = 0; i < need_cnt; i++) {
         long reg_err = -EINVAL;
-        bps[i] = register_for_tid(&attr, attach_tids[i], cur_pid, cur_tgid, &reg_err);
+        bps[i] = register_for_tid(&attr, attach_tids[i], cur_pid, eff_tgid,
+                                  uid, is_proxy, &resolved_tgid, &reg_err);
         if (!bps[i]) {
             splyra_hwbp_unreg_list(bps, i);
             return reg_err;
         }
     }
+    if (is_proxy)
+        owner_tgid = resolved_tgid;
 
     bridge_lock();
-    if (!splyra_is_authorized_locked(uid, token)) {
+    if (!splyra_is_session_valid_locked(caller_uid, token, uid)) {
         bridge_unlock();
         splyra_hwbp_unreg_list(bps, need_cnt);
         return -EPERM;
+    }
+    {
+        uint32_t rule_ids[MAX_HW_RULES];
+        int rule_count = 0;
+        int j;
+        for (i = 0; i < MAX_HW_WATCHES; i++) {
+            int seen = 0;
+            if (!g_hw_watches[i].active || g_hw_watches[i].uid != uid ||
+                (!is_proxy && g_hw_watches[i].owner_tgid != owner_tgid))
+                continue;
+            for (j = 0; j < rule_count; j++)
+                if (rule_ids[j] == g_hw_watches[i].rule_id) seen = 1;
+            if (!seen) {
+                if (rule_count < MAX_HW_RULES) rule_ids[rule_count] = g_hw_watches[i].rule_id;
+                rule_count++;
+            }
+        }
+        if (rule_count >= MAX_HW_RULES) {
+            bridge_unlock();
+            splyra_hwbp_unreg_list(bps, need_cnt);
+            return -ENOSPC;
+        }
     }
 
     for (i = 0; i < MAX_HW_WATCHES; i++) {
@@ -487,7 +651,7 @@ long splyra_cmd_hwbp_add(uid_t uid, pid_t cur_tgid, uint64_t token, const void _
         w->user_disabled = 0;
         w->rule_id = new_id;
         w->uid = uid;
-        w->owner_tgid = cur_tgid;
+        w->owner_tgid = owner_tgid;
         w->target_tid = attach_tids[i];
         w->addr = req.addr;
         w->bp_type = req.bp_type;
@@ -518,7 +682,7 @@ long splyra_cmd_hwbp_add(uid_t uid, pid_t cur_tgid, uint64_t token, const void _
             : "=r"(mdscr), "=r"(bvr0), "=r"(bcr0), "=r"(wvr0), "=r"(wcr0)
         );
         pr_info("[splyra_bridge] hwbp added id=%u mode=%d tid=%d cur=%d tgid=%d addr=0x%llx type=%u len=%u mdscr=0x%llx b0=0x%llx/0x%llx w0=0x%llx/0x%llx\n",
-                new_id, g_hwbp_hook_mode, req.tid, cur_pid, cur_tgid,
+                new_id, g_hwbp_hook_mode, req.tid, cur_pid, owner_tgid,
                 (unsigned long long)req.addr, req.bp_type, req.bp_len,
                 (unsigned long long)mdscr,
                 (unsigned long long)bvr0, (unsigned long long)bcr0,
@@ -534,7 +698,121 @@ long splyra_cmd_hwbp_add(uid_t uid, pid_t cur_tgid, uint64_t token, const void _
     return (long)new_id;
 }
 
-long splyra_cmd_hwbp_del(uid_t uid, pid_t cur_tgid, uint32_t target_id)
+long splyra_cmd_hwbp_attach_tid(
+    uid_t uid,
+    pid_t eff_tgid,
+    int is_proxy,
+    const struct splyra_hwbp_attach_tid_req *attach)
+{
+    struct splyra_hwbp_req req;
+    struct splyra_perf_event_attr attr;
+    struct splyra_hw_watch *rule = NULL;
+    void *bp;
+    int slot = -1;
+    int i;
+    int rule_live = 0;
+    long err = 0;
+    int user_disabled;
+    pid_t rule_tgid = eff_tgid;
+    pid_t resolved_tgid = eff_tgid;
+
+    if (!attach || attach->rule_id == 0 || attach->tid <= 0)
+        return -EINVAL;
+    if (!g_register_user_hw_breakpoint || !g_unregister_hw_breakpoint)
+        return -EOPNOTSUPP;
+
+    /* HWBP_ADD(tid=0) already binds the calling TID in direct mode. */
+    if (!is_proxy && attach->tid == splyra_get_current_pid())
+        return 0;
+
+    memset(&req, 0, sizeof(req));
+    bridge_lock();
+    for (i = 0; i < MAX_HW_WATCHES; i++) {
+        if (!g_hw_watches[i].active || g_hw_watches[i].muted || g_hw_watches[i].uid != uid ||
+            (!is_proxy && g_hw_watches[i].owner_tgid != eff_tgid) ||
+            g_hw_watches[i].rule_id != attach->rule_id ||
+            (g_hw_watches[i].flags & SPLYRA_HW_FLAG_ALL_THREADS) == 0)
+            continue;
+        if (g_hw_watches[i].target_tid == attach->tid) {
+            bridge_unlock();
+            return 0;
+        }
+        if (!rule) rule = &g_hw_watches[i];
+    }
+    if (!rule) {
+        bridge_unlock();
+        return -ENOENT;
+    }
+    rule_tgid = rule->owner_tgid;
+    req.addr = rule->addr;
+    req.bp_type = rule->bp_type;
+    req.bp_len = rule->bp_len;
+    req.tid = attach->tid;
+    req.flags = rule->flags;
+    req.reg_op_cnt = rule->reg_op_cnt;
+    for (i = 0; i < SPLYRA_HW_MAX_REG_OPS; i++) req.reg_ops[i] = rule->reg_ops[i];
+    user_disabled = rule->user_disabled;
+    bridge_unlock();
+
+    init_hwbp_attr(&attr, &req);
+    bp = register_for_tid(&attr, attach->tid, splyra_get_current_pid(), rule_tgid,
+                          uid, is_proxy, &resolved_tgid, &err);
+    if (!bp) return (err == -ESRCH) ? 0 : (err ? err : -ESRCH);
+    if (is_proxy && resolved_tgid != rule_tgid) {
+        g_unregister_hw_breakpoint((struct perf_event *)bp);
+        return -EPERM;
+    }
+
+    bridge_lock();
+    rule = NULL;
+    for (i = 0; i < MAX_HW_WATCHES; i++) {
+        if (g_hw_watches[i].active && g_hw_watches[i].uid == uid &&
+            g_hw_watches[i].owner_tgid == rule_tgid && g_hw_watches[i].rule_id == attach->rule_id &&
+            (g_hw_watches[i].flags & SPLYRA_HW_FLAG_ALL_THREADS) != 0) {
+            rule = &g_hw_watches[i];
+            rule_live = 1;
+            break;
+        }
+    }
+    if (rule_live) {
+        for (i = 0; i < MAX_HW_WATCHES; i++) {
+            if (g_hw_watches[i].active && g_hw_watches[i].uid == uid &&
+                g_hw_watches[i].owner_tgid == rule_tgid && g_hw_watches[i].rule_id == attach->rule_id &&
+                g_hw_watches[i].target_tid == attach->tid) {
+                slot = -2; /* raced with wake_up_new_task: idempotent */
+                break;
+            }
+            if (!g_hw_watches[i].active && slot == -1) slot = i;
+        }
+    }
+    if (rule && slot >= 0) {
+        struct splyra_hw_watch *w = &g_hw_watches[slot];
+        w->active = 1;
+        w->muted = 0;
+        w->user_disabled = user_disabled;
+        w->rule_id = attach->rule_id;
+        w->uid = uid;
+        w->owner_tgid = rule_tgid;
+        w->target_tid = attach->tid;
+        w->addr = req.addr;
+        w->bp_type = req.bp_type;
+        w->bp_len = req.bp_len;
+        w->flags = req.flags;
+        w->reg_op_cnt = req.reg_op_cnt;
+        for (i = 0; i < SPLYRA_HW_MAX_REG_OPS; i++) w->reg_ops[i] = req.reg_ops[i];
+        w->bp = bp;
+        w->hits = 0;
+        splyra_refresh_counts_locked();
+        bp = NULL;
+    }
+    bridge_unlock();
+    if (bp) g_unregister_hw_breakpoint((struct perf_event *)bp);
+    if (!rule_live) return -ENOENT;
+    if (slot == -1) return -ENOSPC;
+    return 1;
+}
+
+long splyra_cmd_hwbp_del(uid_t uid, pid_t eff_tgid, int is_proxy, uint32_t target_id)
 {
     void *bps[MAX_HW_WATCHES];
     int bp_cnt = 0;
@@ -547,7 +825,7 @@ long splyra_cmd_hwbp_del(uid_t uid, pid_t cur_tgid, uint32_t target_id)
     bridge_lock();
     for (i = 0; i < MAX_HW_WATCHES; i++) {
         if (g_hw_watches[i].active && g_hw_watches[i].uid == uid &&
-            g_hw_watches[i].owner_tgid == cur_tgid &&
+            (is_proxy || g_hw_watches[i].owner_tgid == eff_tgid) &&
             g_hw_watches[i].rule_id == target_id) {
             if (g_hw_watches[i].bp && bp_cnt < MAX_HW_WATCHES)
                 bps[bp_cnt++] = g_hw_watches[i].bp;

@@ -19,7 +19,7 @@ static int valid_user_range(uint64_t addr, uint64_t len)
     return 1;
 }
 
-static int target_task_uid_matches(struct task_struct *task, uid_t expected_uid)
+int splyra_task_uid_matches(struct task_struct *task, uid_t expected_uid)
 {
     const void *cred_ptr;
     uint32_t target_uid;
@@ -41,6 +41,7 @@ static int target_task_uid_matches(struct task_struct *task, uid_t expected_uid)
 static long do_vm_xfer(
     uid_t caller_uid,
     pid_t cur_tgid,
+    int is_proxy,
     int32_t target_pid,
     uint64_t addr,
     void *kbuf,
@@ -53,7 +54,10 @@ static long do_vm_xfer(
     if (used_vm_err)
         *used_vm_err = 0;
 
-    if (target_pid <= 0 || target_pid == cur_tgid) {
+    if (is_proxy) {
+        if (target_pid <= 0 || target_pid == cur_tgid)
+            return -EINVAL;
+    } else if (target_pid <= 0 || target_pid == cur_tgid) {
         if (!g_access_process_vm) {
             if (used_vm_err)
                 *used_vm_err = -EOPNOTSUPP;
@@ -89,7 +93,7 @@ static long do_vm_xfer(
             return -ESRCH;
         }
         if (caller_uid != 0)
-            uid_ok = target_task_uid_matches(t, caller_uid);
+            uid_ok = splyra_task_uid_matches(t, caller_uid);
         if (uid_ok == 0)
             mm = g_get_task_mm(t);
         if (g_rcu_read_unlock)
@@ -107,7 +111,7 @@ static long do_vm_xfer(
     }
 }
 
-long splyra_cmd_mem_read(uid_t uid, pid_t cur_tgid, const void __user *in_user)
+long splyra_cmd_mem_read(uid_t uid, pid_t cur_tgid, int is_proxy, const void __user *in_user)
 {
     struct splyra_mem_req req;
     uint64_t uaddr;
@@ -134,7 +138,7 @@ long splyra_cmd_mem_read(uid_t uid, pid_t cur_tgid, const void __user *in_user)
         return -ENOMEM;
     memset(kbuf, 0, (size_t)req.len);
 
-    done = do_vm_xfer(uid, cur_tgid, req.pid, uaddr, kbuf, (int)req.len, SPLYRA_FOLL_FORCE, &vm_err);
+    done = do_vm_xfer(uid, cur_tgid, is_proxy, req.pid, uaddr, kbuf, (int)req.len, SPLYRA_FOLL_FORCE, &vm_err);
     if (done <= 0) {
         g_vfree(kbuf);
         return (done < 0) ? done : -EFAULT;
@@ -153,7 +157,7 @@ long splyra_cmd_mem_read(uid_t uid, pid_t cur_tgid, const void __user *in_user)
     return done;
 }
 
-long splyra_cmd_mem_write(uid_t uid, pid_t cur_tgid, const void __user *in_user)
+long splyra_cmd_mem_write(uid_t uid, pid_t cur_tgid, int is_proxy, const void __user *in_user)
 {
     struct splyra_mem_req req;
     uint64_t uaddr;
@@ -188,7 +192,7 @@ long splyra_cmd_mem_write(uid_t uid, pid_t cur_tgid, const void __user *in_user)
     if ((req.flags & SPLYRA_MEM_FLAG_FORCE) != 0)
         gup_flags |= SPLYRA_FOLL_FORCE;
 
-    done = do_vm_xfer(uid, cur_tgid, req.pid, uaddr, kbuf, (int)req.len, gup_flags, &vm_err);
+    done = do_vm_xfer(uid, cur_tgid, is_proxy, req.pid, uaddr, kbuf, (int)req.len, gup_flags, &vm_err);
     if (done <= 0) {
         g_vfree(kbuf);
         return (done < 0) ? done : -EFAULT;
