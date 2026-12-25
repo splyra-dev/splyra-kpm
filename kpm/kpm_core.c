@@ -17,6 +17,8 @@ volatile int g_active_hw_watches = 0;
 volatile int g_active_fd_hide_rules = 0;
 volatile int g_active_uname_rules = 0;
 volatile int g_active_proxy_sessions = 0;
+volatile int g_active_sessions = 0;
+volatile int g_active_exit_watches = 0;
 volatile int g_dyn_hooked[MAX_DYN_SYSCALL_NR];
 
 struct splyra_session g_sessions[MAX_SESSIONS];
@@ -30,6 +32,10 @@ struct splyra_uname_rule g_uname_rules[MAX_UNAME_RULES];
 struct splyra_sc_rule g_sc_rules[MAX_SC_RULES];
 struct splyra_event_ring g_event_rings[MAX_EVENT_RINGS];
 struct splyra_hw_watch g_hw_watches[MAX_HW_WATCHES];
+struct splyra_exit_watch g_exit_watches[MAX_EXIT_WATCHES];
+struct splyra_exit_record g_exit_history[MAX_EXIT_HISTORY];
+uint32_t g_exit_history_head = 0;
+uint64_t g_exit_hist_seq = 0;
 char g_diag_lines[SPLYRA_DIAG_LOG_CAP][SPLYRA_DIAG_LINE_LEN];
 uint32_t g_diag_head = 0;
 uint64_t g_total_hits = 0;
@@ -232,6 +238,8 @@ void splyra_refresh_counts_locked(void)
     int fdh = 0;
     int unm = 0;
     int proxy_cnt = 0;
+    int sess_cnt = 0;
+    int exit_cnt = 0;
     int i;
 
     for (i = 0; i < MAX_RULES; i++) {
@@ -271,8 +279,15 @@ void splyra_refresh_counts_locked(void)
             unm++;
     }
     for (i = 0; i < MAX_SESSIONS; i++) {
-        if (g_sessions[i].active && g_sessions[i].is_proxy)
-            proxy_cnt++;
+        if (g_sessions[i].active) {
+            sess_cnt++;
+            if (g_sessions[i].is_proxy)
+                proxy_cnt++;
+        }
+    }
+    for (i = 0; i < MAX_EXIT_WATCHES; i++) {
+        if (g_exit_watches[i].active)
+            exit_cnt++;
     }
 
     __atomic_store_n(&g_active_rules, rules, __ATOMIC_RELEASE);
@@ -285,6 +300,8 @@ void splyra_refresh_counts_locked(void)
     __atomic_store_n(&g_active_fd_hide_rules, fdh, __ATOMIC_RELEASE);
     __atomic_store_n(&g_active_uname_rules, unm, __ATOMIC_RELEASE);
     __atomic_store_n(&g_active_proxy_sessions, proxy_cnt, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_active_sessions, sess_cnt, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_active_exit_watches, exit_cnt, __ATOMIC_RELEASE);
 }
 
 uint64_t splyra_get_ktime_ns(void)
@@ -591,6 +608,18 @@ void splyra_clear_uid_rules_locked(
             removed++;
         }
     }
+    for (i = 0; i < MAX_EXIT_WATCHES; i++) {
+        if (g_exit_watches[i].active && g_exit_watches[i].uid == uid &&
+            (all_tgids || g_exit_watches[i].owner_tgid == match_tgid)) {
+            g_exit_watches[i].active = 0;
+            g_exit_watches[i].muted = 0;
+            g_exit_watches[i].rule_id = 0;
+            g_exit_watches[i].owner_tgid = 0;
+            g_exit_watches[i].flags = 0;
+            g_exit_watches[i].hits = 0;
+            removed++;
+        }
+    }
     splyra_hwbp_detach_uid_locked(uid, match_tgid, all_tgids, free_bps, bp_cnt_out, &hw_removed);
     removed += hw_removed;
     splyra_refresh_counts_locked();
@@ -707,6 +736,16 @@ void splyra_clear_all_state_locked(
         g_uname_rules[i].mask = 0;
         g_uname_rules[i].hits = 0;
     }
+    for (i = 0; i < MAX_EXIT_WATCHES; i++) {
+        g_exit_watches[i].active = 0;
+        g_exit_watches[i].muted = 0;
+        g_exit_watches[i].rule_id = 0;
+        g_exit_watches[i].owner_tgid = 0;
+        g_exit_watches[i].flags = 0;
+        g_exit_watches[i].hits = 0;
+    }
+    g_exit_history_head = 0;
+    g_exit_hist_seq = 0;
     splyra_hwbp_detach_all_locked(free_bps, bp_cnt_out);
     g_total_hits = 0;
     splyra_refresh_counts_locked();

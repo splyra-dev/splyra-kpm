@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #define SPLYRA_KPM_ABI_VER 1U
-#define SPLYRA_KPM_VER "0.9.0"
+#define SPLYRA_KPM_VER "0.10.0"
 
 #define SPLYRA_PRCTL_MAGIC         0x53504C59UL
 #define SPLYRA_CMD_PING            1UL
@@ -35,6 +35,9 @@
 #define SPLYRA_CMD_UNAME_CLEAR     25UL
 #define SPLYRA_CMD_SC_RULE_ADD_V2  26UL
 #define SPLYRA_CMD_HWBP_ATTACH_TID 27UL
+#define SPLYRA_CMD_EXIT_WATCH_ADD  28UL
+#define SPLYRA_CMD_EXIT_WATCH_DEL  29UL
+#define SPLYRA_CMD_EXIT_HISTORY    30UL
 
 #define SPLYRA_CMD_ADMIN_STATUS    0x100UL
 #define SPLYRA_CMD_ADMIN_GRANT     0x101UL
@@ -130,6 +133,15 @@
 #define SPLYRA_DIAG_FLAG_INOTIFY     (1U << 7)
 #define SPLYRA_DIAG_FLAG_UNAME       (1U << 8)
 #define SPLYRA_DIAG_FLAG_PROXY_OPS   (1U << 9)
+#define SPLYRA_DIAG_FLAG_EXIT_WATCH  (1U << 10)
+
+#define SPLYRA_EV_KIND_EXIT              4U
+#define SPLYRA_EXIT_FLAG_INCLUDE_THREADS (1U << 0)
+#define SPLYRA_EXIT_FLAG_PERSIST_UID     (1U << 1)
+#define SPLYRA_EXIT_FLAG_GROUP_LEADER    (1U << 2)
+#define SPLYRA_EXIT_FLAG_COREDUMP        (1U << 3)
+#define MAX_EXIT_WATCHES                 16
+#define MAX_EXIT_HISTORY                 32
 
 #define PTRACE_TRACEME    0UL
 #define PTRACE_ATTACH     16UL
@@ -256,6 +268,24 @@ struct splyra_hwbp_req {
     uint32_t reg_op_cnt;
     uint32_t _pad;
     struct splyra_hw_reg_op reg_ops[SPLYRA_HW_MAX_REG_OPS];
+};
+
+struct splyra_exit_watch_req {
+    uint32_t flags;
+    uint32_t _pad;
+};
+
+struct splyra_exit_record {
+    uint64_t seq;
+    uint64_t ts_ns;
+    uint32_t uid;
+    int32_t tgid;
+    int32_t pid;
+    int32_t exit_code;
+    uint32_t signal;
+    uint32_t status;
+    uint32_t flags;
+    uint32_t _pad;
 };
 
 #endif /* SPLYRA_KPM_ABI_H */

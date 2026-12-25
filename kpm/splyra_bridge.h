@@ -242,6 +242,16 @@ struct splyra_hw_watch {
     uint64_t hits;
 };
 
+struct splyra_exit_watch {
+    int active;
+    int muted;
+    uint32_t rule_id;
+    uid_t uid;
+    pid_t owner_tgid;
+    uint32_t flags;
+    uint64_t hits;
+};
+
 struct mm_struct;
 struct perf_event;
 
@@ -276,6 +286,8 @@ extern volatile int g_active_hw_watches;
 extern volatile int g_active_fd_hide_rules;
 extern volatile int g_active_uname_rules;
 extern volatile int g_active_proxy_sessions;
+extern volatile int g_active_sessions;
+extern volatile int g_active_exit_watches;
 extern volatile int g_dyn_hooked[MAX_DYN_SYSCALL_NR];
 
 extern struct splyra_session g_sessions[MAX_SESSIONS];
@@ -289,6 +301,10 @@ extern struct splyra_uname_rule g_uname_rules[MAX_UNAME_RULES];
 extern struct splyra_sc_rule g_sc_rules[MAX_SC_RULES];
 extern struct splyra_event_ring g_event_rings[MAX_EVENT_RINGS];
 extern struct splyra_hw_watch g_hw_watches[MAX_HW_WATCHES];
+extern struct splyra_exit_watch g_exit_watches[MAX_EXIT_WATCHES];
+extern struct splyra_exit_record g_exit_history[MAX_EXIT_HISTORY];
+extern uint32_t g_exit_history_head;
+extern uint64_t g_exit_hist_seq;
 extern char g_diag_lines[SPLYRA_DIAG_LOG_CAP][SPLYRA_DIAG_LINE_LEN];
 extern uint32_t g_diag_head;
 extern uint64_t g_total_hits;

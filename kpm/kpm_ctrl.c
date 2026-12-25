@@ -23,7 +23,8 @@ static long handle_admin_prctl(unsigned long cmd, uint64_t arg2, const char __us
                 __atomic_load_n(&g_active_maps_rules, __ATOMIC_RELAXED) +
                 __atomic_load_n(&g_active_policies, __ATOMIC_RELAXED) +
                 __atomic_load_n(&g_active_sc_rules, __ATOMIC_RELAXED) +
-                __atomic_load_n(&g_active_hw_watches, __ATOMIC_RELAXED);
+                __atomic_load_n(&g_active_hw_watches, __ATOMIC_RELAXED) +
+                __atomic_load_n(&g_active_exit_watches, __ATOMIC_RELAXED);
         hits = g_total_hits;
         bridge_unlock();
 
@@ -790,6 +791,134 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
             rc = splyra_cmd_hwbp_attach_tid(uid, tgid, is_proxy, &attach);
         break;
     }
+    case SPLYRA_CMD_EXIT_WATCH_ADD: {
+        struct splyra_exit_watch_req ereq;
+        pid_t rule_tgid;
+        int ring_rc;
+        int slot = -1;
+        uint32_t new_id = 0;
+
+        if (!g_exit_hook_installed) {
+            rc = -EOPNOTSUPP;
+            break;
+        }
+        memset(&ereq, 0, sizeof(ereq));
+        if (in_user) {
+            if (splyra_safe_copy_from_user(&ereq, in_user, sizeof(ereq)) != 0) {
+                rc = -EFAULT;
+                break;
+            }
+        } else {
+            ereq.flags = SPLYRA_EXIT_FLAG_PERSIST_UID;
+        }
+        if ((ereq.flags & ~(SPLYRA_EXIT_FLAG_INCLUDE_THREADS | SPLYRA_EXIT_FLAG_PERSIST_UID)) != 0) {
+            rc = -EINVAL;
+            break;
+        }
+        rule_tgid = (is_proxy || (ereq.flags & SPLYRA_EXIT_FLAG_PERSIST_UID) != 0) ? 0 : tgid;
+        ring_rc = splyra_ensure_event_ring(uid, rule_tgid, caller_uid, token);
+        if (ring_rc != 0) {
+            rc = (long)ring_rc;
+            break;
+        }
+        bridge_lock();
+        if (!splyra_is_session_valid_locked(caller_uid, token, uid)) {
+            bridge_unlock();
+            return;
+        }
+        for (i = 0; i < MAX_EXIT_WATCHES; i++) {
+            if (!g_exit_watches[i].active) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            bridge_unlock();
+            rc = -ENOSPC;
+            break;
+        }
+        new_id = g_next_rule_id++;
+        if (new_id == 0)
+            new_id = g_next_rule_id++;
+        g_exit_watches[slot].active = 1;
+        g_exit_watches[slot].muted = 0;
+        g_exit_watches[slot].rule_id = new_id;
+        g_exit_watches[slot].uid = uid;
+        g_exit_watches[slot].owner_tgid = rule_tgid;
+        g_exit_watches[slot].flags = ereq.flags;
+        g_exit_watches[slot].hits = 0;
+        splyra_refresh_counts_locked();
+        bridge_unlock();
+        rc = (long)new_id;
+        break;
+    }
+    case SPLYRA_CMD_EXIT_WATCH_DEL: {
+        uint32_t target_id = (uint32_t)(unsigned long)in_user;
+        int removed = 0;
+        if (target_id == 0) {
+            rc = -EINVAL;
+            break;
+        }
+        bridge_lock();
+        for (i = 0; i < MAX_EXIT_WATCHES; i++) {
+            if (g_exit_watches[i].active && g_exit_watches[i].uid == uid &&
+                g_exit_watches[i].rule_id == target_id &&
+                (is_proxy || g_exit_watches[i].owner_tgid == 0 || g_exit_watches[i].owner_tgid == tgid)) {
+                g_exit_watches[i].active = 0;
+                g_exit_watches[i].muted = 0;
+                g_exit_watches[i].rule_id = 0;
+                g_exit_watches[i].owner_tgid = 0;
+                g_exit_watches[i].flags = 0;
+                g_exit_watches[i].hits = 0;
+                removed++;
+            }
+        }
+        if (removed > 0)
+            splyra_refresh_counts_locked();
+        bridge_unlock();
+        rc = (removed > 0) ? (long)removed : -ENOENT;
+        break;
+    }
+    case SPLYRA_CMD_EXIT_HISTORY: {
+        unsigned long want_ul = (unsigned long)in_user;
+        uint32_t want = (want_ul == 0) ? MAX_EXIT_HISTORY :
+                        (want_ul > MAX_EXIT_HISTORY ? MAX_EXIT_HISTORY : (uint32_t)want_ul);
+        struct splyra_exit_record *tmp;
+        uint32_t total;
+        uint32_t avail;
+        uint32_t copied = 0;
+        uint32_t k;
+
+        if (!out_user) {
+            rc = -EINVAL;
+            break;
+        }
+        if (!g_vmalloc || !g_vfree) {
+            rc = -EOPNOTSUPP;
+            break;
+        }
+        tmp = (struct splyra_exit_record *)g_vmalloc(sizeof(*tmp) * want);
+        if (!tmp) {
+            rc = -ENOMEM;
+            break;
+        }
+        bridge_lock();
+        total = g_exit_history_head;
+        avail = (total < MAX_EXIT_HISTORY) ? total : MAX_EXIT_HISTORY;
+        for (k = 0; k < avail && copied < want; k++) {
+            uint32_t idx = (total - 1U - k) % MAX_EXIT_HISTORY;
+            if (g_exit_history[idx].seq != 0 && g_exit_history[idx].uid == uid) {
+                tmp[copied++] = g_exit_history[idx];
+            }
+        }
+        bridge_unlock();
+        if (copied > 0 && splyra_safe_copy_to_user(out_user, tmp, copied * sizeof(*tmp)) != 0)
+            rc = -EFAULT;
+        else
+            rc = (long)copied;
+        g_vfree(tmp);
+        break;
+    }
     case SPLYRA_CMD_RULE_SET_ENABLED: {
         uint32_t target_id = (uint32_t)(unsigned long)in_user;
         int enable = ((unsigned long)out_user != 0) ? 1 : 0;
@@ -812,6 +941,14 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
                 (is_proxy || g_hw_watches[i].owner_tgid == tgid) &&
                 g_hw_watches[i].rule_id == target_id) {
                 g_hw_watches[i].user_disabled = enable ? 0 : 1;
+                updated++;
+            }
+        }
+        for (i = 0; i < MAX_EXIT_WATCHES; i++) {
+            if (g_exit_watches[i].active && g_exit_watches[i].uid == uid &&
+                g_exit_watches[i].rule_id == target_id &&
+                (is_proxy || g_exit_watches[i].owner_tgid == 0 || g_exit_watches[i].owner_tgid == tgid)) {
+                g_exit_watches[i].muted = enable ? 0 : 1;
                 updated++;
             }
         }
@@ -868,6 +1005,8 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
         if (g_hooked_uname)
             diag->flags |= SPLYRA_DIAG_FLAG_UNAME;
         diag->flags |= SPLYRA_DIAG_FLAG_PROXY_OPS;
+        if (g_exit_hook_installed)
+            diag->flags |= SPLYRA_DIAG_FLAG_EXIT_WATCH;
 
         diag->hwbp_mode = g_hwbp_hook_mode;
         diag->ring_cap = SPLYRA_RING_CAP;
@@ -916,6 +1055,10 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
         }
         for (i = 0; i < MAX_UNAME_RULES; i++) {
             if (g_uname_rules[i].active)
+                rule_cnt++;
+        }
+        for (i = 0; i < MAX_EXIT_WATCHES; i++) {
+            if (g_exit_watches[i].active)
                 rule_cnt++;
         }
         diag->sessions = sess_cnt;
@@ -1258,6 +1401,24 @@ void splyra_before_prctl(hook_fargs5_t *args, void *udata)
                 }
             }
         }
+        for (i = 0; i < MAX_EXIT_WATCHES; i++) {
+            if (g_exit_watches[i].active && g_exit_watches[i].uid == uid &&
+                (g_exit_watches[i].owner_tgid == 0 || g_exit_watches[i].owner_tgid == tgid)) {
+                int w = snprintf(resp + pos, sizeof(resp) - (size_t)pos,
+                                 "exit[%u]:flags=0x%x en=%d (tgid=%d hits=%llu)\n",
+                                 g_exit_watches[i].rule_id, g_exit_watches[i].flags,
+                                 g_exit_watches[i].muted ? 0 : 1,
+                                 g_exit_watches[i].owner_tgid,
+                                 (unsigned long long)g_exit_watches[i].hits);
+                if (w > 0) {
+                    if (pos + w >= (int)sizeof(resp)) {
+                        pos = (int)sizeof(resp) - 1;
+                        goto list_done;
+                    }
+                    pos += w;
+                }
+            }
+        }
 list_done:
         bridge_unlock();
         resp[pos] = '\0';
@@ -1294,7 +1455,8 @@ long splyra_ctl0(const char *args, char *__user out_msg, int outlen)
                 __atomic_load_n(&g_active_maps_rules, __ATOMIC_RELAXED) +
                 __atomic_load_n(&g_active_policies, __ATOMIC_RELAXED) +
                 __atomic_load_n(&g_active_sc_rules, __ATOMIC_RELAXED) +
-                __atomic_load_n(&g_active_hw_watches, __ATOMIC_RELAXED);
+                __atomic_load_n(&g_active_hw_watches, __ATOMIC_RELAXED) +
+                __atomic_load_n(&g_active_exit_watches, __ATOMIC_RELAXED);
         hits = g_total_hits;
         bridge_unlock();
         snprintf(resp, sizeof(resp),

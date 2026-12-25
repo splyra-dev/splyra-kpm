@@ -72,6 +72,9 @@ static void usage(const char *prog)
             "  %s <hex_token> fd-unhide <pattern>\n"
             "  %s <hex_token> uname-set <release>\n"
             "  %s <hex_token> uname-clear\n"
+            "  %s <hex_token> exit-watch [threads]\n"
+            "  %s <hex_token> exit-del <rule_id>\n"
+            "  %s <hex_token> exit-history [limit]\n"
             "  %s <hex_token> list\n"
             "  %s <hex_token> clear [self]\n"
             "  %s admin-status\n"
@@ -83,7 +86,7 @@ static void usage(const char *prog)
             prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
             prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
             prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
-            prog, prog, prog);
+            prog, prog, prog, prog, prog, prog);
 }
 
 static unsigned long parse_policy_bit(const char *name)
@@ -117,11 +120,14 @@ int main(int argc, char **argv)
     struct splyra_uname_req uname_req;
     struct splyra_diag_info diag_info;
     struct splyra_proxy_grant_req proxy_req;
+    struct splyra_exit_watch_req exit_req;
+    struct splyra_exit_record exit_hist[MAX_EXIT_HISTORY];
     uint8_t mem_buf[4096];
     int is_poll = 0;
     int is_ring_stats = 0;
     int is_mem_read = 0;
     int is_diag = 0;
+    int is_exit_hist = 0;
     long rc;
 
     if (argc < 2) {
@@ -140,6 +146,8 @@ int main(int argc, char **argv)
     memset(&uname_req, 0, sizeof(uname_req));
     memset(&diag_info, 0, sizeof(diag_info));
     memset(&proxy_req, 0, sizeof(proxy_req));
+    memset(&exit_req, 0, sizeof(exit_req));
+    memset(exit_hist, 0, sizeof(exit_hist));
     memset(mem_buf, 0, sizeof(mem_buf));
 
     if (strcmp(argv[1], "admin-status") == 0) {
@@ -453,6 +461,25 @@ int main(int argc, char **argv)
             arg4 = SPLYRA_RULE_PERSIST_UID;
         } else if (strcmp(op, "uname-clear") == 0) {
             cmd = SPLYRA_CMD_UNAME_CLEAR;
+        } else if (strcmp(op, "exit-watch") == 0) {
+            exit_req.flags = SPLYRA_EXIT_FLAG_PERSIST_UID;
+            if (argc >= 4 && strcmp(argv[3], "threads") == 0)
+                exit_req.flags |= SPLYRA_EXIT_FLAG_INCLUDE_THREADS;
+            cmd = SPLYRA_CMD_EXIT_WATCH_ADD;
+            arg3 = (unsigned long)&exit_req;
+        } else if (strcmp(op, "exit-del") == 0) {
+            if (argc < 4) {
+                usage(argv[0]);
+                return 2;
+            }
+            cmd = SPLYRA_CMD_EXIT_WATCH_DEL;
+            arg3 = strtoul(argv[3], NULL, 10);
+        } else if (strcmp(op, "exit-history") == 0) {
+            unsigned long lim = (argc >= 4) ? strtoul(argv[3], NULL, 10) : MAX_EXIT_HISTORY;
+            cmd = SPLYRA_CMD_EXIT_HISTORY;
+            arg3 = lim;
+            arg4 = (unsigned long)exit_hist;
+            is_exit_hist = 1;
         } else if (strcmp(op, "list") == 0) {
             cmd = SPLYRA_CMD_LIST;
             arg4 = (unsigned long)out_buf;
@@ -511,6 +538,23 @@ int main(int argc, char **argv)
                (unsigned long long)diag_info.mdscr_el1, (unsigned long long)diag_info.total_hits,
                diag_info.sessions, diag_info.active_rules,
                diag_info.log_count, diag_info.log_seq, diag_info.logs);
+        return 0;
+    }
+    if (is_exit_hist) {
+        long i;
+        printf("\n");
+        for (i = 0; i < rc && i < MAX_EXIT_HISTORY; i++) {
+            printf("  #%llu uid=%u tgid=%d pid=%d code=0x%x sig=%u status=%u flags=0x%x ts=%llu\n",
+                   (unsigned long long)exit_hist[i].seq,
+                   exit_hist[i].uid,
+                   exit_hist[i].tgid,
+                   exit_hist[i].pid,
+                   (unsigned int)exit_hist[i].exit_code,
+                   exit_hist[i].signal,
+                   exit_hist[i].status,
+                   exit_hist[i].flags,
+                   (unsigned long long)exit_hist[i].ts_ns);
+        }
         return 0;
     }
     if (is_mem_read) {
