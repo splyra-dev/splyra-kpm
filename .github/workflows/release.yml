@@ -60,6 +60,15 @@ jobs:
           (cd kpm/release && sha256sum splyra_bridge-*.kpm > SHA256SUMS.txt)
           ls -lh kpm/release/
 
+      - name: Generate release notes
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          python3 .github/scripts/gen_release_notes.py \
+            --tag "${{ github.ref_name }}" \
+            --repo "${{ github.repository }}" \
+            --output kpm/release/RELEASE_NOTES.md \
+            --tg-output kpm/release/TG_NOTES.txt
+
       - name: Upload workflow artifacts (manual test run)
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: actions/upload-artifact@v4
@@ -73,7 +82,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          body_path: kpm/release/RELEASE_NOTES.md
           files: |
             kpm/release/splyra_bridge-*.kpm
             kpm/release/SHA256SUMS.txt
@@ -89,4 +98,5 @@ jobs:
             --kind kpm \
             --tag "${{ github.ref_name }}" \
             --repo "${{ github.repository }}" \
+            --notes-file kpm/release/TG_NOTES.txt \
             --files kpm/release/splyra_bridge-*.kpm
